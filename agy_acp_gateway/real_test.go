@@ -239,7 +239,7 @@ func TestRealACP(t *testing.T) {
 		return v
 	}
 	// A deterministic 1x1 PNG; the CCPA capture verifies the inline image bytes.
-	img := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl7p2QAAAAASUVORK5CYII="
+	img := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 	a := post(obj{"instructions": "offline-system-marker", "input": []obj{{"role": "user", "content": []obj{{"type": "input_text", "text": "first-offline"}, {"type": "input_image", "image_url": "data:image/png;base64," + img}}}}})
 	if !strings.Contains(enc(a["output"]), "offline-final") {
 		t.Fatal(a)
@@ -357,6 +357,52 @@ func TestRealACP(t *testing.T) {
 			t.Fatalf("missing terminal event for %s", path)
 		}
 	}
+
+	// Verify idle reap + session/load natively restores the same upstream sessionId and system prompt.
+	dormantPost := func(body obj) obj {
+		t.Helper()
+		req, err := http.NewRequest("POST", api.URL+"/v1/chat/completions", strings.NewReader(enc(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Conversation-Id", "real-dormant-check")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		if res.StatusCode != 200 {
+			t.Fatalf("HTTP %d: %s", res.StatusCode, b)
+		}
+		var v obj
+		if err = json.Unmarshal(b, &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	dSys := obj{"role": "system", "content": "dormant-system-marker"}
+	d1 := assistant(dormantPost(obj{"messages": []obj{dSys, user("dormant-turn-1")}}))
+	cc.mu.Lock()
+	dormantSID1 := str(cc.turns[len(cc.turns)-1]["sessionId"])
+	cc.mu.Unlock()
+	g.mu.Lock()
+	for _, s := range g.sessions {
+		if strings.HasSuffix(s.key, "/real-dormant-check") {
+			s.last = time.Now().Add(-2 * g.cfg.idle)
+		}
+	}
+	g.mu.Unlock()
+	g.reap()
+	dormantPost(obj{"messages": []obj{dSys, user("dormant-turn-1"), d1, user("dormant-turn-2")}})
+	cc.mu.Lock()
+	dormantTurn2 := cc.turns[len(cc.turns)-1]
+	cc.mu.Unlock()
+	if str(dormantTurn2["sessionId"]) != dormantSID1 || !strings.Contains(systemPromptText(dormantTurn2), "dormant-system-marker") || g.telemetry.dashboard()["session_reloaded"] != uint64(1) {
+		t.Fatalf("real session/load mismatch: sid1=%q sid2=%q sys=%q reloaded=%v", dormantSID1, str(dormantTurn2["sessionId"]), systemPromptText(dormantTurn2), g.telemetry.dashboard()["session_reloaded"])
+	}
+	t.Log("real ACP dormant reap + session/load wake-up passed with identical upstream sessionId")
 
 	// Defense-in-depth: when explicitly running agy's built-in default agent (or on fallback),
 	// built-in write_file and run_command calls must still be denied by session/request_permission.
@@ -476,7 +522,7 @@ func TestRealResponsesStatelessRestart(t *testing.T) {
 	}) {
 		t.FailNow()
 	}
-	image := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl7p2QAAAAASUVORK5CYII="
+	image := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 	value := uid("replay-value-")
 	if !t.Run("resume_after_shutdown", func(t *testing.T) {
 		addr, _, client := startTestCLI(t, bin, args...)

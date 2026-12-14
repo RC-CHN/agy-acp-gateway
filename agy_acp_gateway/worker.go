@@ -311,6 +311,9 @@ func runProcess(ctx context.Context, c command, g *gateway) (time.Duration, erro
 		if s.peer == p {
 			// A busy handler owns the pending RPC. Let it receive the buffered
 			// reply or the reader's terminal error before releasing its turn.
+			if !g.paused {
+				g.archiveLocked(s, nil)
+			}
 			g.forgetLocked(s)
 			if !s.busy && s.turn != nil {
 				s.turn.cancel()
@@ -548,6 +551,7 @@ func (g *gateway) pauseWorker() {
 			s.turn.cancel()
 		}
 	}
+	g.clearDormantLocked()
 	g.mu.Unlock()
 	if stop != nil {
 		stop()

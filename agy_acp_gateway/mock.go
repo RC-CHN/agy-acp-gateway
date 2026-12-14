@@ -19,6 +19,7 @@ type mockSession struct {
 type mockACP struct {
 	mu       sync.Mutex
 	sessions map[string]*mockSession
+	archived map[string]bool
 	http     *http.Client
 }
 
@@ -72,7 +73,16 @@ func (m *mockACP) handle(p *peer, f frame) {
 		switch f.Method {
 		case "initialize":
 			reply(obj{"protocolVersion": 1, "agentInfo": obj{"name": "offline mock", "version": "1"}})
-		case "session/new":
+		case "session/new", "session/load":
+			if f.Method == "session/load" {
+				m.mu.Lock()
+				ok := id != "" && m.archived[id]
+				m.mu.Unlock()
+				if !ok {
+					p.reject(f.ID)
+					return
+				}
+			}
 			s = &mockSession{}
 			servers := arr(f.Params["mcpServers"])
 			if len(servers) > 0 {
@@ -91,9 +101,18 @@ func (m *mockACP) handle(p *peer, f frame) {
 				}
 				s.tools = arr(v["tools"])
 			}
-			id = uid("mock_")
+			if f.Method == "session/new" {
+				id = uid("mock_")
+			} else {
+				// Mirror real agy's replayHistory notifications emitted during session/load.
+				p.notify("session/update", obj{"sessionId": id, "update": obj{"sessionUpdate": "agent_message_chunk", "content": obj{"type": "text", "text": "historical-replay-must-be-ignored"}}})
+			}
 			m.mu.Lock()
+			if m.archived == nil {
+				m.archived = map[string]bool{}
+			}
 			m.sessions[id] = s
+			delete(m.archived, id)
 			m.mu.Unlock()
 			reply(obj{"sessionId": id, "models": obj{"currentModelId": "mock", "availableModels": []obj{{"modelId": "mock", "name": "Mock"}, {"modelId": "mock-alt", "name": "Mock Alternative"}}}, "configOptions": []obj{{"id": "thought_level", "options": []obj{{"value": "low"}, {"value": "high"}}}}})
 		case "session/close", "session/cancel":
@@ -102,6 +121,12 @@ func (m *mockACP) handle(p *peer, f frame) {
 				s.cancel()
 			}
 			if f.Method == "session/close" {
+				if _, existed := m.sessions[id]; existed {
+					if m.archived == nil {
+						m.archived = map[string]bool{}
+					}
+					m.archived[id] = true
+				}
 				delete(m.sessions, id)
 			}
 			m.mu.Unlock()

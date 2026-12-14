@@ -772,13 +772,14 @@
           .map(([label, n]) => label + " " + number.format(n));
         metrics("runtime", [
           ["ACP", c.alive ? "就绪" : "等待连接"],
-          ["会话 / 上限", x.active + " / " + x.max],
+          ["会话 / 上限", x.active + " / " + x.max + (x.dormant ? " · 休眠 " + x.dormant : "")],
           ["挂起工具", x.pending_tool_calls],
           ["拦截权限", x.denied_permissions],
           ["agy 版本", c.version || "—"],
           ["状态码观测器", (c.observer || "acp-only") +
             (c.last_observation_source ? " · 最近来源 " + c.last_observation_source : "")],
           ["增量复用", t.session_reused],
+          ["休眠唤醒", t.session_reloaded || 0],
           ["工具续接", t.tool_resumed],
           ["新建或重放", number.format(t.session_rebuilt) + (rebuildParts.length ? " (" + rebuildParts.join(" · ") + ")" : "")],
           ["客户端断开", t.client_cancelled],

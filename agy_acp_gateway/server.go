@@ -138,7 +138,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), g.cfg.turnTimeout)
 	defer cancel()
 	// An HTTP disconnect also interrupts session initialization.
-	if err = g.begin(ctx, l, q); err != nil {
+	if err = g.begin(ctx, &l, q); err != nil {
 		f := requestFailure(err, ctx, q, l)
 		g.requireAuth(l.s.peer, f)
 		g.drop(l.s)

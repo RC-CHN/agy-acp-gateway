@@ -60,7 +60,7 @@ func (g *gateway) adminStatus() obj {
 		},
 		"acp": obj{"alive": alive, "uptime_s": int(time.Since(g.started).Seconds()), "models": g.modelsLocked(), "default_model": g.defaultModel,
 			"model_details": g.modelDirectoryLocked(), "version": version, "observer": observer, "last_observation_source": lastObservation},
-		"sessions": obj{"active": len(g.sessions), "max": g.cfg.maxSessions, "pending_tool_calls": pending, "denied_permissions": g.denied.Load()},
+		"sessions": obj{"active": len(g.sessions), "max": g.cfg.maxSessions, "dormant": g.dormantTotal, "pending_tool_calls": pending, "denied_permissions": g.denied.Load()},
 		"usage":    g.usage.snapshot(), "telemetry": g.telemetry.dashboard(), "persistent_usage": g.cfg.usageFile != "",
 	}
 }

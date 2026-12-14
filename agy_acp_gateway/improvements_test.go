@@ -212,7 +212,7 @@ func TestEphemeralUserBlocksAndCustomSessionHeaders(t *testing.T) {
 	}
 
 	// Removing an image block must NOT be treated as an ephemeral text strip.
-	img := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl7p2QAAAAASUVORK5CYII="
+	img := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 	imgTurn := obj{"role": "user", "content": []obj{
 		{"type": "text", "text": "describe image"},
 		{"type": "image_url", "image_url": obj{"url": "data:image/png;base64," + img}},
@@ -330,4 +330,134 @@ func TestEvictionPrefersSingleTurnOverMultiTurn(t *testing.T) {
 	if len(f.framesFor("session/new")) != beforeNew {
 		t.Fatalf("expected multi-turn session 'long' to survive eviction of single-turn session 'short'")
 	}
+}
+
+func TestDormantSessionLoadAndFallback(t *testing.T) {
+	c := defaults()
+	c.maxSessions = 1
+	c.metrics = true
+	f := fixtureFor(t, c)
+	tools := specs("weather")
+
+	post := func(path string, body obj, headers http.Header) obj {
+		t.Helper()
+		w := invoke(context.Background(), f.g, "POST", "/v1/"+path, enc(body), headers)
+		if w.Code != 200 {
+			t.Fatalf("%s HTTP %d: %s", path, w.Code, w.Body.String())
+		}
+		var out obj
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1) Turn 1 with tools, then idle-reap into dormant index.
+	hdr := http.Header{"X-Conversation-Id": {"dormant-conv"}}
+	r1 := post("responses", obj{"input": []any{user("hello")}, "tools": tools}, hdr)
+	f.g.mu.Lock()
+	var origID string
+	for _, s := range f.g.sessions {
+		origID = s.id
+		s.last = time.Now().Add(-2 * c.idle)
+	}
+	f.g.mu.Unlock()
+	f.g.reap()
+	f.g.mu.Lock()
+	if len(f.g.sessions) != 0 || f.g.dormantTotal != 1 {
+		f.g.mu.Unlock()
+		t.Fatalf("expected 0 live and 1 dormant session after reap, got live=%d dormant=%d", len(f.g.sessions), f.g.dormantTotal)
+	}
+	f.g.mu.Unlock()
+
+	// 2) Turn 2 wakes via session/load, rebinds new MCP token, ignores replay updates, and sends only delta prompt.
+	beforeNew := len(f.framesFor("session/new"))
+	turn2In := withOutput([]any{user("hello")}, r1, user("tools: wake"))
+	r2 := post("responses", obj{"input": turn2In, "tools": tools}, hdr)
+	calls := responseCalls(r2)
+	if len(calls) != 1 || str(calls[0]["name"]) != "weather" {
+		t.Fatalf("expected tool call after session/load MCP rebind, got %v", r2)
+	}
+	if strings.Contains(enc(r2), "historical-replay-must-be-ignored") {
+		t.Fatalf("historical replay update leaked into response: %v", r2)
+	}
+	loads := f.framesFor("session/load")
+	if len(loads) != 1 || str(loads[0].Params["sessionId"]) != origID || len(f.framesFor("session/new")) != beforeNew {
+		t.Fatalf("expected session/load(%s) without session/new, loads=%v news=%d", origID, loads, len(f.framesFor("session/new")))
+	}
+	prompts := f.framesFor("session/prompt")
+	lastPrompt := enc(prompts[len(prompts)-1].Params["prompt"])
+	if strings.Contains(lastPrompt, "Conversation history follows") || !strings.Contains(lastPrompt, "tools: wake") {
+		t.Fatalf("expected incremental prompt after session/load, got %s", lastPrompt)
+	}
+	// Finish tool turn so session becomes idle again.
+	r2Done := post("responses", obj{"input": withOutput(turn2In, r2, callResult(calls[0]["call_id"], "sunny")), "tools": tools}, hdr)
+	if !strings.Contains(responseText(r2Done), "sunny") {
+		t.Fatalf("tool resume after session/load failed: %v", r2Done)
+	}
+
+	// 3) Evict via maxSessions=1, then wake again via session/load (exercises close->load serialization).
+	post("responses", obj{"input": "other conversation"}, http.Header{"X-Conversation-Id": {"other-conv"}})
+	turn3In := withOutput(withOutput(turn2In, r2, callResult(calls[0]["call_id"], "sunny")), r2Done, user("after eviction"))
+	r3 := post("responses", obj{"input": turn3In, "tools": tools}, hdr)
+	if responseText(r3) != "echo: after eviction" || len(f.framesFor("session/load")) != 2 {
+		t.Fatalf("expected second session/load after eviction, text=%q loads=%d", responseText(r3), len(f.framesFor("session/load")))
+	}
+
+	stats := f.g.telemetry.dashboard()
+	if stats["session_reloaded"] != uint64(2) {
+		t.Fatalf("expected session_reloaded=2, got %v", stats["session_reloaded"])
+	}
+	metricsRes := invoke(context.Background(), f.g, "GET", "/metrics", "", nil)
+	if !strings.Contains(metricsRes.Body.String(), "agy_gateway_session_reloaded_total 2\n") {
+		t.Fatalf("missing reloaded metric:\n%s", metricsRes.Body.String())
+	}
+
+	// 4) Fallback to session/new + replayBlocks when session/load fails.
+	fFail := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/load" {
+			p.reject(fr.ID)
+			return true
+		}
+		return false
+	})
+	hdrFail := http.Header{"X-Conversation-Id": {"fallback-conv"}}
+	a1 := assistant(postJSONWithHeaders(t, fFail.g, "chat/completions", chat(user("first")), hdrFail, 200))
+	fFail.g.mu.Lock()
+	for _, s := range fFail.g.sessions {
+		s.last = time.Now().Add(-2 * time.Hour)
+	}
+	fFail.g.mu.Unlock()
+	fFail.g.reap()
+	a2 := assistant(postJSONWithHeaders(t, fFail.g, "chat/completions", chat(user("first"), a1, user("second")), hdrFail, 200))
+	if str(a2["content"]) != "echo: second" || len(fFail.framesFor("session/load")) != 1 || len(fFail.framesFor("session/new")) != 2 {
+		t.Fatalf("fallback from failed session/load failed: a2=%v loads=%d news=%d", a2, len(fFail.framesFor("session/load")), len(fFail.framesFor("session/new")))
+	}
+	// Verify pauseWorker clears dormant sessions (account switch isolation).
+	fFail.g.mu.Lock()
+	for _, s := range fFail.g.sessions {
+		s.last = time.Now().Add(-2 * time.Hour)
+	}
+	fFail.g.mu.Unlock()
+	fFail.g.reap()
+	fFail.g.mu.Lock()
+	fFail.g.clearDormantLocked()
+	if fFail.g.dormantTotal != 0 || len(fFail.g.dormant) != 0 {
+		fFail.g.mu.Unlock()
+		t.Fatalf("expected dormant sessions cleared")
+	}
+	fFail.g.mu.Unlock()
+}
+
+func postJSONWithHeaders(t *testing.T, g *gateway, path string, b obj, headers http.Header, code int) obj {
+	t.Helper()
+	w := invoke(context.Background(), g, "POST", "/v1/"+path, enc(b), headers)
+	if w.Code != code {
+		t.Fatalf("%s: HTTP %d (want %d) %s", path, w.Code, code, w.Body.String())
+	}
+	var v obj
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
 }
