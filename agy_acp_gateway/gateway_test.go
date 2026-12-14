@@ -626,3 +626,55 @@ func TestSoftBlockResidualToolsPrompt(t *testing.T) {
 		t.Fatalf("expected empty append when disabled, got %q", got)
 	}
 }
+
+func TestNormalizeACPUsage(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       obj
+		responses bool
+		wantIn    uint64
+		wantOut   uint64
+		wantCache uint64
+		wantTotal uint64
+	}{
+		{
+			name:      "disjoint high cache hit from agy",
+			raw:       obj{"inputTokens": float64(2508), "cachedReadTokens": float64(18341), "outputTokens": float64(361), "thoughtTokens": float64(200), "totalTokens": float64(21210)},
+			responses: false,
+			wantIn:    20849, wantOut: 361, wantCache: 18341, wantTotal: 21210,
+		},
+		{
+			name:      "disjoint with cached write tokens",
+			raw:       obj{"inputTokens": float64(500), "cachedReadTokens": float64(100), "cachedWriteTokens": float64(4000), "outputTokens": float64(100), "totalTokens": float64(4700)},
+			responses: true,
+			wantIn:    4600, wantOut: 100, wantCache: 100, wantTotal: 4700,
+		},
+		{
+			name:      "already inclusive upstream",
+			raw:       obj{"inputTokens": float64(100), "cachedReadTokens": float64(20), "outputTokens": float64(50), "totalTokens": float64(150)},
+			responses: false,
+			wantIn:    100, wantOut: 50, wantCache: 20, wantTotal: 150,
+		},
+		{
+			name:      "full cache hit without totalTokens",
+			raw:       obj{"inputTokens": float64(0), "cachedReadTokens": float64(500), "outputTokens": float64(10)},
+			responses: true,
+			wantIn:    500, wantOut: 10, wantCache: 500, wantTotal: 510,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := asObj(usage(tc.raw, tc.responses))
+			inKey, outKey := "prompt_tokens", "completion_tokens"
+			if tc.responses {
+				inKey, outKey = "input_tokens", "output_tokens"
+			}
+			if got[inKey] != tc.wantIn || got[outKey] != tc.wantOut || got["total_tokens"] != tc.wantTotal {
+				t.Fatalf("got %v, want in=%d out=%d total=%d", got, tc.wantIn, tc.wantOut, tc.wantTotal)
+			}
+			if asObj(got[inKey+"_details"])["cached_tokens"] != tc.wantCache {
+				t.Fatalf("cached_tokens = %v, want %d", got, tc.wantCache)
+			}
+		})
+	}
+}

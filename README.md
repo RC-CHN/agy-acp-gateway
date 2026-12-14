@@ -129,7 +129,7 @@ docker run --rm --init --user "$(id -u):$(id -g)" \
   -e HOME=/data \
   -e GATEWAY_API_KEY \
   -e HTTPS_PROXY -e NO_PROXY \
-  ghcr.io/rc-chn/agy-acp-gateway:v0.1.3 \
+  ghcr.io/rc-chn/agy-acp-gateway:v0.1.5 \
   -listen 0.0.0.0:8080 -agy /usr/local/bin/agy -live
 ```
 

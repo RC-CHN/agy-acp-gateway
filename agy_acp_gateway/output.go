@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -213,22 +214,65 @@ func (o *output) history() []message {
 	return history
 }
 
+type tokenUsage struct {
+	input, output, cached, reasoning, total uint64
+}
+
+func tokenCount(u obj, field string) uint64 {
+	switch v := u[field].(type) {
+	case float64:
+		if v > 0 && v <= 1<<53 && math.Trunc(v) == v {
+			return uint64(v)
+		}
+	case int:
+		if v > 0 {
+			return uint64(v)
+		}
+	case int64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case uint64:
+		return v
+	}
+	return 0
+}
+
+// ACP (agy) reports inputTokens excluding cachedReadTokens/cachedWriteTokens
+// (totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens),
+// whereas OpenAI APIs define prompt_tokens/input_tokens as inclusive of cached_tokens.
+func normalizeACPUsage(u obj) tokenUsage {
+	if u == nil {
+		return tokenUsage{}
+	}
+	rawIn := tokenCount(u, "inputTokens")
+	cachedRead := tokenCount(u, "cachedReadTokens")
+	cachedWrite := tokenCount(u, "cachedWriteTokens")
+	out := tokenCount(u, "outputTokens")
+	reasoning := tokenCount(u, "thoughtTokens")
+	total := tokenCount(u, "totalTokens")
+	cached := cachedRead + cachedWrite
+	in := rawIn + cached
+	if total > 0 && rawIn+out == total && rawIn >= cached {
+		in = rawIn
+	}
+	if total < in+out {
+		total = in + out
+	}
+	return tokenUsage{input: in, output: out, cached: cachedRead, reasoning: reasoning, total: total}
+}
+
 func usage(u obj, responses bool) any {
 	if u == nil {
 		return nil
 	}
-	n := func(k string) any {
-		if v := u[k]; v != nil {
-			return v
-		}
-		return 0
-	}
+	t := normalizeACPUsage(u)
 	input, output := "prompt_tokens", "completion_tokens"
 	if responses {
 		input = "input_tokens"
 		output = "output_tokens"
 	}
-	return obj{input: n("inputTokens"), output: n("outputTokens"), "total_tokens": n("totalTokens"), input + "_details": obj{"cached_tokens": n("cachedReadTokens")}, output + "_details": obj{"reasoning_tokens": n("thoughtTokens")}}
+	return obj{input: t.input, output: t.output, "total_tokens": t.total, input + "_details": obj{"cached_tokens": t.cached}, output + "_details": obj{"reasoning_tokens": t.reasoning}}
 }
 func (o *output) finish(result obj) {
 	finish := "stop"

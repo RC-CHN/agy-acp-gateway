@@ -216,7 +216,7 @@ func (m *mockACP) handle(p *peer, f frame) {
 			if strings.HasPrefix(last, "length:") {
 				stop = "max_tokens"
 			}
-			reply(obj{"stopReason": stop, "usage": obj{"inputTokens": 12, "outputTokens": 5, "cachedReadTokens": 3, "thoughtTokens": 2, "totalTokens": 17}})
+			reply(obj{"stopReason": stop, "usage": obj{"inputTokens": 9, "outputTokens": 5, "cachedReadTokens": 3, "thoughtTokens": 2, "totalTokens": 17}})
 		default:
 			if len(f.ID) > 0 {
 				p.reject(f.ID)

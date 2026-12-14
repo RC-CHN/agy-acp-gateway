@@ -126,14 +126,8 @@ func (g *gateway) recordRequest(at time.Time, path, id, model string, f *failure
 	defer t.mu.Unlock()
 	now := time.Now()
 	t.today(now)
-	u := asObj(result["usage"])
-	token := func(field string) uint64 {
-		if v, ok := u[field].(float64); ok && v > 0 && v <= 1<<53 && math.Trunc(v) == v {
-			return uint64(v)
-		}
-		return 0
-	}
-	delta := usageTotals{Requests: 1, Input: token("inputTokens"), Output: token("outputTokens"), Cached: token("cachedReadTokens"), Reasoning: token("thoughtTokens")}
+	u := normalizeACPUsage(asObj(result["usage"]))
+	delta := usageTotals{Requests: 1, Input: u.input, Output: u.output, Cached: u.cached, Reasoning: u.reasoning}
 	if f != nil {
 		delta.Errors = 1
 		provider, _ := f.upstream["provider_http_status"].(int)

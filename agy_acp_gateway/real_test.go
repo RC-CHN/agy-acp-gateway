@@ -260,8 +260,9 @@ func TestRealACP(t *testing.T) {
 		t.Fatalf("multi-turn session, exact system prompt or image mapping mismatch: got=%q want=%q", systemPromptText(r1), wantR1Sys)
 	}
 	assertCleanTurn(t, r1, nil, false)
-	if asObj(asObj(b["usage"])["input_tokens_details"])["cached_tokens"] != float64(3) {
-		t.Fatalf("cached usage: %v", b["usage"])
+	gotUsage := asObj(b["usage"])
+	if gotUsage["input_tokens"] != float64(32) || gotUsage["output_tokens"] != float64(5) || gotUsage["total_tokens"] != float64(37) || asObj(gotUsage["input_tokens_details"])["cached_tokens"] != float64(3) {
+		t.Fatalf("normalized usage mismatch: %v", gotUsage)
 	}
 	// A clean turn without client instructions sends only the residual-tool soft-block guard.
 	noSys := post(obj{"input": "no-system-probe"})
