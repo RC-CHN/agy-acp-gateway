@@ -196,6 +196,7 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 | `GATEWAY_AUTH_KEEPALIVE_INTERVAL` | `30m` | 已登录状态下的空闲静默保活间隔，`0` 表示关闭 |
 | `GATEWAY_USAGE_FILE` | 空 | 可选用量文件路径。容器可设为 `/data/gateway-usage.json` |
 | `GATEWAY_STATUS_OBSERVER` | `frida`（amd64 镜像） | 上游状态码观测模式：`frida` / `store` / `off` |
+| `GATEWAY_SENSITIVE_WORDS` | 内置预置词表 | 系统提示词 `U+034F` 零宽混淆词表（JSON 字符串数组）；设为空数组 `[]` 可关闭 |
 | `AGY_DATA_VOLUME` | `<项目名>_agy-data` | 指定复用的 Docker 数据卷名称 |
 | `AGY_EXPECTED_VERSION` / `AGY_EXPECTED_SHA256` | 空 | 可选构建参数，用于构建 AIO 镜像时校验 `agy` 版本与 ELF SHA-256 |
 
@@ -215,6 +216,7 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 | `-model-map` | `{}` | 模型别名映射，例如 `'{"gpt-4o":"实际模型ID"}'` |
 | `-agent` | `gateway-clean` | 指定 ACP Agent；传 `default` 可恢复 `agy` 原生代理 |
 | `-soft-block-residual-tools` | `true` | 软屏蔽 `agy` 无法从底层移除的残留内置工具名 |
+| `-sensitive-words` | 读取 `GATEWAY_SENSITIVE_WORDS` 或内置预置词表 | 系统提示词 `U+034F` 零宽混淆词表（JSON 字符串数组），传 `[]` 可关闭 |
 | `-max-sessions` | `64` | 最大内存会话数 |
 | `-max-concurrent-turns` | `8` | 最大并发执行回合数 |
 | `-session-idle-ttl` | `20m` | 空闲会话过期时间 |

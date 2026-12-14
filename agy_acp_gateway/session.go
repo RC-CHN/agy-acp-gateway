@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -23,13 +24,14 @@ type config struct {
 	idle, toolTimeout, turnTimeout, batch       time.Duration
 	bodyLimit                                   int64
 	models                                      map[string]string
+	sensitiveWords                              []string
 	softBlockResidualTools, cacheStateless      bool
 	metrics                                     bool
 	usageFile                                   string
 }
 
 func defaults() config {
-	return config{authKeepalive: 30 * time.Minute, dashboard: true, credentialMode: "managed", mode: "mock", agent: cleanAgentName, maxSessions: 64, maxTurns: 8, idle: 20 * time.Minute, toolTimeout: 5 * time.Minute, turnTimeout: 15 * time.Minute, batch: 40 * time.Millisecond, bodyLimit: 32 << 20, softBlockResidualTools: true}
+	return config{authKeepalive: 30 * time.Minute, dashboard: true, credentialMode: "managed", mode: "mock", agent: cleanAgentName, maxSessions: 64, maxTurns: 8, idle: 20 * time.Minute, toolTimeout: 5 * time.Minute, turnTimeout: 15 * time.Minute, batch: 40 * time.Millisecond, bodyLimit: 32 << 20, sensitiveWords: slices.Clone(defaultSensitiveWords), softBlockResidualTools: true}
 }
 
 // Exact unprefixed built-in tool names that agy v1.5.14 still injects even under
@@ -72,6 +74,7 @@ type gateway struct {
 	modelDetails                  map[string]modelInfo
 	denied                        atomic.Uint64
 	cfg                           config
+	sensitiveRE                   *regexp.Regexp
 	ctx                           context.Context
 	mu                            sync.Mutex
 	worker                        *peer
@@ -116,7 +119,7 @@ type turn struct {
 }
 
 func newGateway(ctx context.Context, c config) *gateway {
-	g := &gateway{wake: make(chan struct{}, 1), ctx: ctx, cfg: c, sessions: map[string]*session{}, keys: map[string]map[*session]struct{}{}, tips: map[string]*session{}, ids: map[string]*session{}, started: time.Now()}
+	g := &gateway{wake: make(chan struct{}, 1), ctx: ctx, cfg: c, sensitiveRE: compileSensitiveWords(c.sensitiveWords), sessions: map[string]*session{}, keys: map[string]map[*session]struct{}{}, tips: map[string]*session{}, ids: map[string]*session{}, started: time.Now()}
 	g.auth = newAuthManager(g)
 	g.telemetry.history = usageHistory{Version: 1, Models: map[string]usageTotals{}}
 	g.telemetry.cooldowns = map[string]cooldown{}
@@ -243,7 +246,7 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool) error
 		servers = append(servers, obj{"type": "http", "name": "vbridge", "url": g.cfg.bridgeURL + "/mcp/" + s.token, "headers": []any{}})
 	}
 	meta := obj{"disableBuiltInTools": true}
-	if sys := effectiveSystemPrompt(s.system, len(s.tools) > 0, g.cfg.softBlockResidualTools); sys != "" {
+	if sys := obfuscateSensitiveWords(effectiveSystemPrompt(s.system, len(s.tools) > 0, g.cfg.softBlockResidualTools), g.sensitiveRE); sys != "" {
 		meta["antigravity"] = obj{"systemPrompt": obj{"append": sys}}
 	}
 	// A disconnected HTTP client cannot cancel session/new by ID yet. Keep its
