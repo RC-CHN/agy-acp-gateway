@@ -65,19 +65,18 @@ func run(ctx context.Context) error {
 	flag.DurationVar(&c.turnTimeout, "turn-timeout", c.turnTimeout, "complete ACP prompt timeout")
 	flag.Int64Var(&c.bodyLimit, "body-limit", c.bodyLimit, "maximum HTTP body bytes")
 	flag.BoolVar(&c.softBlockResidualTools, "soft-block-residual-tools", c.softBlockResidualTools, "append a minimal system instruction telling the model never to call residual agy built-in tools by exact name (manage_task, and list_resources/read_resource when MCP tools are registered)")
-	if value := os.Getenv("GATEWAY_SENSITIVE_WORDS"); value != "" {
-		words, err := parseSensitiveWords(value)
-		if err != nil {
-			return fmt.Errorf("GATEWAY_SENSITIVE_WORDS: %w", err)
-		}
-		c.sensitiveWords = words
-	}
-	flag.Func("sensitive-words", "JSON string array of sensitive words to obfuscate with U+034F in system prompts (defaults to GATEWAY_SENSITIVE_WORDS or built-in preset; pass [] to disable)", func(value string) error {
-		words, err := parseSensitiveWords(value)
-		if err != nil {
-			return err
-		}
-		c.sensitiveWords = words
+	var sensitiveFlagVal string
+	var sensitiveFlagSet bool
+	flag.Func("sensitive-words", "JSON string array of sensitive words to obfuscate with U+200A in system prompts (defaults to GATEWAY_SENSITIVE_WORDS or built-in preset; pass [] to disable)", func(value string) error {
+		sensitiveFlagVal = value
+		sensitiveFlagSet = true
+		return nil
+	})
+	var replacesFlagVal string
+	var replacesFlagSet bool
+	flag.Func("system-prompt-replaces", "JSON string map of literal substring replacements applied to system prompts before sending to agy (defaults to GATEWAY_SYSTEM_PROMPT_REPLACES; pass {} to disable)", func(value string) error {
+		replacesFlagVal = value
+		replacesFlagSet = true
 		return nil
 	})
 	if value := os.Getenv("GATEWAY_DASHBOARD"); value != "" {
@@ -104,6 +103,32 @@ func run(ctx context.Context) error {
 	flag.BoolVar(&c.metrics, "metrics", false, "serve Prometheus metrics with the gateway API key")
 	flag.StringVar(&c.usageFile, "usage-file", os.Getenv("GATEWAY_USAGE_FILE"), "persist numeric usage counters in this JSON file")
 	flag.Parse()
+	if sensitiveFlagSet {
+		words, err := parseSensitiveWords(sensitiveFlagVal)
+		if err != nil {
+			return fmt.Errorf("-sensitive-words: %w", err)
+		}
+		c.sensitiveWords = words
+	} else if value := os.Getenv("GATEWAY_SENSITIVE_WORDS"); value != "" {
+		words, err := parseSensitiveWords(value)
+		if err != nil {
+			return fmt.Errorf("GATEWAY_SENSITIVE_WORDS: %w", err)
+		}
+		c.sensitiveWords = words
+	}
+	if replacesFlagSet {
+		rules, err := parseSystemPromptReplaces(replacesFlagVal)
+		if err != nil {
+			return fmt.Errorf("-system-prompt-replaces: %w", err)
+		}
+		c.systemPromptReplaces = rules
+	} else if value := os.Getenv("GATEWAY_SYSTEM_PROMPT_REPLACES"); value != "" {
+		rules, err := parseSystemPromptReplaces(value)
+		if err != nil {
+			return fmt.Errorf("GATEWAY_SYSTEM_PROMPT_REPLACES: %w", err)
+		}
+		c.systemPromptReplaces = rules
+	}
 	c.sessionHeaders = parseHeaderNames(sessionHeadersRaw)
 	if c.authKeepalive < 0 {
 		return errors.New("auth-keepalive-interval must be nonnegative")

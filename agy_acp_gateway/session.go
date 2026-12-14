@@ -26,6 +26,7 @@ type config struct {
 	bodyLimit                                   int64
 	models                                      map[string]string
 	sensitiveWords                              []string
+	systemPromptReplaces                        map[string]string
 	sessionHeaders                              []string
 	softBlockResidualTools, cacheStateless      bool
 	metrics                                     bool
@@ -77,6 +78,7 @@ type gateway struct {
 	denied                        atomic.Uint64
 	cfg                           config
 	sensitiveRE                   *regexp.Regexp
+	systemReplacer                *strings.Replacer
 	ctx                           context.Context
 	mu                            sync.Mutex
 	worker                        *peer
@@ -134,7 +136,7 @@ type turn struct {
 }
 
 func newGateway(ctx context.Context, c config) *gateway {
-	g := &gateway{wake: make(chan struct{}, 1), ctx: ctx, cfg: c, sensitiveRE: compileSensitiveWords(c.sensitiveWords), sessions: map[string]*session{}, keys: map[string]map[*session]struct{}{}, tips: map[string]*session{}, ids: map[string]*session{}, dormant: map[string]map[*dormantSession]struct{}{}, started: time.Now()}
+	g := &gateway{wake: make(chan struct{}, 1), ctx: ctx, cfg: c, sensitiveRE: compileSensitiveWords(c.sensitiveWords), systemReplacer: compileSystemPromptReplaces(c.systemPromptReplaces), sessions: map[string]*session{}, keys: map[string]map[*session]struct{}{}, tips: map[string]*session{}, ids: map[string]*session{}, dormant: map[string]map[*dormantSession]struct{}{}, started: time.Now()}
 	g.auth = newAuthManager(g)
 	g.telemetry.history = usageHistory{Version: 1, Models: map[string]usageTotals{}}
 	g.telemetry.cooldowns = map[string]cooldown{}
@@ -417,7 +419,11 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, l *le
 		servers = append(servers, obj{"type": "http", "name": "vbridge", "url": g.cfg.bridgeURL + "/mcp/" + s.token, "headers": []any{}})
 	}
 	meta := obj{"disableBuiltInTools": true}
-	if sys := obfuscateSensitiveWords(effectiveSystemPrompt(s.system, len(s.tools) > 0, g.cfg.softBlockResidualTools), g.sensitiveRE); sys != "" {
+	transformedSys, err := transformSystemPrompt(s.system, g.systemReplacer, g.sensitiveRE, int(g.cfg.bodyLimit))
+	if err != nil {
+		return false, false, problem(413, "system_prompt_too_large", "The transformed system prompt exceeds the gateway size limit.")
+	}
+	if sys := effectiveSystemPrompt(transformedSys, len(s.tools) > 0, g.cfg.softBlockResidualTools); sys != "" {
 		meta["antigravity"] = obj{"systemPrompt": obj{"append": sys}}
 	}
 	// A disconnected HTTP client cannot cancel session/new by ID yet. Keep its

@@ -129,7 +129,7 @@ docker run --rm --init --user "$(id -u):$(id -g)" \
   -e HOME=/data \
   -e GATEWAY_API_KEY \
   -e HTTPS_PROXY -e NO_PROXY \
-  ghcr.io/rc-chn/agy-acp-gateway:v0.1.2 \
+  ghcr.io/rc-chn/agy-acp-gateway:v0.1.3 \
   -listen 0.0.0.0:8080 -agy /usr/local/bin/agy -live
 ```
 
@@ -196,7 +196,8 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 | `GATEWAY_AUTH_KEEPALIVE_INTERVAL` | `30m` | 已登录状态下的空闲静默保活间隔，`0` 表示关闭 |
 | `GATEWAY_USAGE_FILE` | 空 | 可选用量文件路径。容器可设为 `/data/gateway-usage.json` |
 | `GATEWAY_STATUS_OBSERVER` | `frida`（amd64 镜像） | 上游状态码观测模式：`frida` / `store` / `off` |
-| `GATEWAY_SENSITIVE_WORDS` | 内置预置词表 | 系统提示词 `U+034F` 零宽混淆词表（JSON 字符串数组）；设为空数组 `[]` 可关闭 |
+| `GATEWAY_SENSITIVE_WORDS` | 内置预置词表 | 系统提示词 `U+200A`（Hair Space）混淆词表（JSON 字符串数组）；设为空数组 `[]` 可关闭 |
+| `GATEWAY_SYSTEM_PROMPT_REPLACES` | 空 | 系统提示词字面子串替换映射（JSON 字符串对象，如 `'{"old":"new"}'`）；设为空对象 `{}` 可关闭 |
 | `GATEWAY_CACHE_STATELESS_RESPONSES` | `false` | 允许带完整历史的 `store: false` Responses 在内部复用 ACP 会话与上游缓存 |
 | `GATEWAY_SESSION_IDLE_TTL` | `20m` | 空闲会话过期时间 |
 | `GATEWAY_MAX_SESSIONS` | `64` | 最大内存会话数 |
@@ -220,7 +221,8 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 | `-model-map` | `{}` | 模型别名映射，例如 `'{"gpt-4o":"实际模型ID"}'` |
 | `-agent` | `gateway-clean` | 指定 ACP Agent；传 `default` 可恢复 `agy` 原生代理 |
 | `-soft-block-residual-tools` | `true` | 软屏蔽 `agy` 无法从底层移除的残留内置工具名 |
-| `-sensitive-words` | 读取 `GATEWAY_SENSITIVE_WORDS` 或内置预置词表 | 系统提示词 `U+034F` 零宽混淆词表（JSON 字符串数组），传 `[]` 可关闭 |
+| `-sensitive-words` | 读取 `GATEWAY_SENSITIVE_WORDS` 或内置预置词表 | 系统提示词 `U+200A`（Hair Space）混淆词表（JSON 字符串数组），传 `[]` 可关闭 |
+| `-system-prompt-replaces` | 读取 `GATEWAY_SYSTEM_PROMPT_REPLACES`（默认空） | 系统提示词字面子串替换映射（JSON 字符串对象），传 `{}` 可关闭 |
 | `-max-sessions` | 读取 `GATEWAY_MAX_SESSIONS`（默认 `64`） | 最大内存会话数 |
 | `-max-concurrent-turns` | `8` | 最大并发执行回合数 |
 | `-session-idle-ttl` | 读取 `GATEWAY_SESSION_IDLE_TTL`（默认 `20m`） | 空闲会话过期时间 |

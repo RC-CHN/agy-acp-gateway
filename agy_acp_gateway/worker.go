@@ -507,6 +507,8 @@ func withLoopbackNoProxy(env []string) []string {
 		key, value, _ := strings.Cut(item, "=")
 		if key == "NO_PROXY" || key == "no_proxy" {
 			add(value)
+		} else if key == "GATEWAY_SYSTEM_PROMPT_REPLACES" || key == "GATEWAY_SENSITIVE_WORDS" {
+			continue
 		} else {
 			result = append(result, item)
 		}
