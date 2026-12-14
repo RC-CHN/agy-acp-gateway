@@ -9,13 +9,13 @@ extern guint32 counts[200];
 void classified(GumInvocationContext *ic) {
     const guint8 *error = (const guint8 *)ic->cpu_context->rax;
     if (error == NULL) return;
-    const gint code = *(const gint *)(error + 0x64);
+    const gint code = *(const gint *)(error + __CODE_OFFSET__);
     if (code >= 400 && code <= 599) {
         __asm__ volatile ("lock incl %0" : "+m" (counts[code - 400]) : : "cc", "memory");
     }
 }
 `, { counts });
-Interceptor.attach(Process.mainModule.base.add(0xa6be573), native.classified);
+Interceptor.attach(Process.mainModule.base.add(__HOOK_OFFSET__), native.classified);
 rpc.exports = {
     snapshot() { return counts.readByteArray(200 * 4); }
 };

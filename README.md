@@ -171,7 +171,7 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
   - 无状态重放仅透传可见文本、推理摘要、工具调用与结果、图片，无法恢复上游隐藏推理签名或 KV 缓存。
 - **错误响应与上游状态码还原**：
   - 所有生成接口都会返回 `X-Request-Id` 与结构化 JSON 错误（SSE 开流后的错误以错误帧 / `response.failed` 结束）。
-  - Linux `amd64` 镜像默认在 agy 1.5.14 的模型错误分类器读取 HTTP 状态码，并用当前会话的终态记录核实归属。错误响应的 `error.upstream.observation_source` 为 `frida` 或 `trajectory_store`，原始状态码在 `provider_http_status`；有可信的重试提示时才返回 `Retry-After`。可用 `GATEWAY_STATUS_OBSERVER=store` 单独读取会话库，或用 `off` 关闭观测。
+  - Linux `amd64` 镜像默认在已验证版本（agy 1.5.14 / 1.5.30）的模型错误分类器读取 HTTP 状态码，并用当前会话的终态记录核实归属。错误响应的 `error.upstream.observation_source` 为 `frida` 或 `trajectory_store`，原始状态码在 `provider_http_status`；有可信的重试提示时才返回 `Retry-After`。可用 `GATEWAY_STATUS_OBSERVER=store` 单独读取会话库，或用 `off` 关闭观测。
 
 ---
 

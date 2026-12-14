@@ -185,6 +185,15 @@ def model_metadata(blob, error, code):
     return result
 
 
+def gen_error_matches(gen_err, short, code):
+    if not short:
+        return False
+    if gen_err == short:
+        return True
+    return (re.match(rf"^transport error \((?:[A-Za-z_]+, )?HTTP {code}\): ", gen_err) is not None
+            and gen_err.endswith(": " + short))
+
+
 def stored_status(sid, before, wire_text):
     if before is None:
         return 0
@@ -235,11 +244,19 @@ def stored_status(sid, before, wire_text):
                 return 0
             with db.blobopen("gen_metadata", "data", generation, readonly=True) as blob:
                 record = fields(blob, (0, len(blob)), {5: 2})
-                if not short or read_text(blob, record[5]) != short:
+                if not gen_error_matches(read_text(blob, record[5]), short, code):
                     return 0
             return metadata
     except (OSError, sqlite3.Error, ValueError, KeyError, IndexError, OverflowError):
         return 0
+
+
+PINNED_BINARIES = {
+    # agy 1.5.14 linux/amd64
+    "37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94": (0xa6be573, 0x64),
+    # agy 1.5.30 linux/amd64
+    "54665b3dac7445b08a0c2807e6db12de03ff5872e3d3adb59f8a0a8b1ead9c78": (0xd4cb277, 0x64),
+}
 
 
 def main():
@@ -254,8 +271,12 @@ def main():
         digest = hashlib.sha256()
         for block in iter(lambda: sample.read(1 << 20), b""):
             digest.update(block)
-    if digest.hexdigest() != "37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94":
+    pinned = PINNED_BINARIES.get(digest.hexdigest())
+    if pinned is None:
         sys.exit("unsupported agy binary for status observation")
+    if backend == "frida":
+        hook_offset, code_offset = pinned
+        agent = agent.replace("__HOOK_OFFSET__", hex(hook_offset)).replace("__CODE_OFFSET__", hex(code_offset))
     if args == ["--check"]:
         return
     router = subprocess.Popen([binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
