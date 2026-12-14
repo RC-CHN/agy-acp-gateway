@@ -58,6 +58,7 @@ func fixtureWithACP(t *testing.T, c config, intercept func(*peer, frame) bool) *
 		}
 	})
 	f.mock = child
+	p.canLoad, p.canResume = true, true
 	g.worker = p
 	g.catalog = []string{"mock", "mock-alt"}
 	go p.read(r2)

@@ -370,38 +370,36 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 	}
 	f.g.mu.Unlock()
 
-	// 2) Turn 2 wakes via session/load, rebinds new MCP token, ignores replay updates, and sends only delta prompt.
+	// 2) Turn 2 wakes via session/resume (preferred over session/load when advertised), rebinds MCP token, and sends only delta prompt.
 	beforeNew := len(f.framesFor("session/new"))
 	turn2In := withOutput([]any{user("hello")}, r1, user("tools: wake"))
 	r2 := post("responses", obj{"input": turn2In, "tools": tools}, hdr)
 	calls := responseCalls(r2)
 	if len(calls) != 1 || str(calls[0]["name"]) != "weather" {
-		t.Fatalf("expected tool call after session/load MCP rebind, got %v", r2)
+		t.Fatalf("expected tool call after session/resume MCP rebind, got %v", r2)
 	}
-	if strings.Contains(enc(r2), "historical-replay-must-be-ignored") {
-		t.Fatalf("historical replay update leaked into response: %v", r2)
-	}
-	loads := f.framesFor("session/load")
-	if len(loads) != 1 || str(loads[0].Params["sessionId"]) != origID || len(f.framesFor("session/new")) != beforeNew {
-		t.Fatalf("expected session/load(%s) without session/new, loads=%v news=%d", origID, loads, len(f.framesFor("session/new")))
+	resumes := f.framesFor("session/resume")
+	if len(resumes) != 1 || str(resumes[0].Params["sessionId"]) != origID || len(f.framesFor("session/new")) != beforeNew {
+		t.Fatalf("expected session/resume(%s) without session/new, resumes=%v news=%d", origID, resumes, len(f.framesFor("session/new")))
 	}
 	prompts := f.framesFor("session/prompt")
 	lastPrompt := enc(prompts[len(prompts)-1].Params["prompt"])
 	if strings.Contains(lastPrompt, "Conversation history follows") || !strings.Contains(lastPrompt, "tools: wake") {
-		t.Fatalf("expected incremental prompt after session/load, got %s", lastPrompt)
+		t.Fatalf("expected incremental prompt after session/resume, got %s", lastPrompt)
 	}
 	// Finish tool turn so session becomes idle again.
 	r2Done := post("responses", obj{"input": withOutput(turn2In, r2, callResult(calls[0]["call_id"], "sunny")), "tools": tools}, hdr)
 	if !strings.Contains(responseText(r2Done), "sunny") {
-		t.Fatalf("tool resume after session/load failed: %v", r2Done)
+		t.Fatalf("tool resume after session/resume failed: %v", r2Done)
 	}
 
-	// 3) Evict via maxSessions=1, then wake again via session/load (exercises close->load serialization).
+	// 3) Disable resume capability (v1.5.14 mode), evict via maxSessions=1, then wake via session/load (verifies replay suppression + close->load order).
+	f.g.worker.canResume = false
 	post("responses", obj{"input": "other conversation"}, http.Header{"X-Conversation-Id": {"other-conv"}})
 	turn3In := withOutput(withOutput(turn2In, r2, callResult(calls[0]["call_id"], "sunny")), r2Done, user("after eviction"))
 	r3 := post("responses", obj{"input": turn3In, "tools": tools}, hdr)
-	if responseText(r3) != "echo: after eviction" || len(f.framesFor("session/load")) != 2 {
-		t.Fatalf("expected second session/load after eviction, text=%q loads=%d", responseText(r3), len(f.framesFor("session/load")))
+	if responseText(r3) != "echo: after eviction" || len(f.framesFor("session/load")) != 1 || strings.Contains(enc(r3), "historical-replay-must-be-ignored") {
+		t.Fatalf("expected session/load after eviction without replay leak, text=%q loads=%d", responseText(r3), len(f.framesFor("session/load")))
 	}
 
 	stats := f.g.telemetry.dashboard()
@@ -413,9 +411,9 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 		t.Fatalf("missing reloaded metric:\n%s", metricsRes.Body.String())
 	}
 
-	// 4) Fallback to session/new + replayBlocks when session/load fails.
+	// 4) Fallback to session/new + replayBlocks on -32601/-32002, and do NOT mask -32000 auth errors.
 	fFail := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
-		if fr.Method == "session/load" {
+		if fr.Method == "session/resume" {
 			p.reject(fr.ID)
 			return true
 		}
@@ -430,23 +428,114 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 	fFail.g.mu.Unlock()
 	fFail.g.reap()
 	a2 := assistant(postJSONWithHeaders(t, fFail.g, "chat/completions", chat(user("first"), a1, user("second")), hdrFail, 200))
-	if str(a2["content"]) != "echo: second" || len(fFail.framesFor("session/load")) != 1 || len(fFail.framesFor("session/new")) != 2 {
-		t.Fatalf("fallback from failed session/load failed: a2=%v loads=%d news=%d", a2, len(fFail.framesFor("session/load")), len(fFail.framesFor("session/new")))
+	if str(a2["content"]) != "echo: second" || len(fFail.framesFor("session/resume")) != 1 || len(fFail.framesFor("session/new")) != 2 {
+		t.Fatalf("fallback from failed session/resume failed: a2=%v resumes=%d news=%d", a2, len(fFail.framesFor("session/resume")), len(fFail.framesFor("session/new")))
 	}
-	// Verify pauseWorker clears dormant sessions (account switch isolation).
-	fFail.g.mu.Lock()
-	for _, s := range fFail.g.sessions {
+
+	// 5) 429 capacity rejection must NOT consume dormant session.
+	cCap := defaults()
+	cCap.maxSessions = 1
+	cCap.maxTurns = 1
+	fCap := fixtureFor(t, cCap)
+	hdrCap := http.Header{"X-Conversation-Id": {"cap-conv"}}
+	ca1 := assistant(postJSONWithHeaders(t, fCap.g, "chat/completions", chat(user("hello cap")), hdrCap, 200))
+	fCap.g.mu.Lock()
+	for _, s := range fCap.g.sessions {
 		s.last = time.Now().Add(-2 * time.Hour)
 	}
-	fFail.g.mu.Unlock()
-	fFail.g.reap()
-	fFail.g.mu.Lock()
-	fFail.g.clearDormantLocked()
-	if fFail.g.dormantTotal != 0 || len(fFail.g.dormant) != 0 {
-		fFail.g.mu.Unlock()
-		t.Fatalf("expected dormant sessions cleared")
+	fCap.g.mu.Unlock()
+	fCap.g.reap()
+	// Hold the single turn slot busy with a waiting prompt.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitDone := make(chan struct{})
+	go func() {
+		invoke(waitCtx, fCap.g, "POST", "/v1/chat/completions", enc(chat(user("wait: busy"))), http.Header{"X-Conversation-Id": {"busy-conv"}})
+		close(waitDone)
+	}()
+	until(t, func() bool { return len(fCap.framesFor("session/prompt")) >= 2 })
+	postJSONWithHeaders(t, fCap.g, "chat/completions", chat(user("hello cap"), ca1, user("retry after 429")), hdrCap, 429)
+	cancelWait()
+	<-waitDone
+	until(t, func() bool { fCap.g.mu.Lock(); defer fCap.g.mu.Unlock(); return fCap.g.activeLocked() == 0 })
+	// Dormant session must still be intact and wake via session/resume!
+	ca2 := assistant(postJSONWithHeaders(t, fCap.g, "chat/completions", chat(user("hello cap"), ca1, user("retry after 429")), hdrCap, 200))
+	if str(ca2["content"]) != "echo: retry after 429" || len(fCap.framesFor("session/resume")) != 1 {
+		t.Fatalf("dormant session lost after 429: ca2=%v resumes=%d", ca2, len(fCap.framesFor("session/resume")))
 	}
-	fFail.g.mu.Unlock()
+
+	// 6) Uncertain session/close failure must skip session/resume and safely fall back to session/new.
+	fBadClose := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/close" {
+			_ = p.send(obj{"jsonrpc": "2.0", "id": fr.ID, "error": obj{"code": -32603, "message": "close failed"}})
+			return true
+		}
+		return false
+	})
+	hdrBC := http.Header{"X-Conversation-Id": {"bad-close"}}
+	ba1 := assistant(postJSONWithHeaders(t, fBadClose.g, "chat/completions", chat(user("bc1")), hdrBC, 200))
+	fBadClose.g.mu.Lock()
+	for _, s := range fBadClose.g.sessions {
+		s.last = time.Now().Add(-2 * time.Hour)
+	}
+	fBadClose.g.mu.Unlock()
+	fBadClose.g.reap()
+	postJSONWithHeaders(t, fBadClose.g, "chat/completions", chat(user("bc1"), ba1, user("bc2")), hdrBC, 200)
+	if len(fBadClose.framesFor("session/resume")) != 0 || len(fBadClose.framesFor("session/new")) != 2 {
+		t.Fatalf("uncertain close should skip session/resume: resumes=%d news=%d", len(fBadClose.framesFor("session/resume")), len(fBadClose.framesFor("session/new")))
+	}
+
+	// 7) -32000 auth error on session/resume must surface 503 (not masked by session/new) and clear dormant index.
+	fAuth := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/resume" {
+			_ = p.send(obj{"jsonrpc": "2.0", "id": fr.ID, "error": obj{"code": -32000, "message": "Authentication required"}})
+			return true
+		}
+		return false
+	})
+	hdrAuth := http.Header{"X-Conversation-Id": {"auth-conv"}}
+	aa1 := assistant(postJSONWithHeaders(t, fAuth.g, "chat/completions", chat(user("auth1")), hdrAuth, 200))
+	fAuth.g.mu.Lock()
+	for _, s := range fAuth.g.sessions {
+		s.last = time.Now().Add(-2 * time.Hour)
+	}
+	fAuth.g.mu.Unlock()
+	fAuth.g.reap()
+	postJSONWithHeaders(t, fAuth.g, "chat/completions", chat(user("auth1"), aa1, user("auth2")), hdrAuth, 503)
+	fAuth.g.mu.Lock()
+	dormantLeft := fAuth.g.dormantTotal
+	fAuth.g.mu.Unlock()
+	if len(fAuth.framesFor("session/new")) != 1 || dormantLeft != 0 {
+		t.Fatalf("auth error should not fall back to session/new and must clear dormant: news=%d dormant=%d", len(fAuth.framesFor("session/new")), dormantLeft)
+	}
+
+	// 8) Empty {} session/resume response skips redundant set_model and preserves configOptions for effort.
+	var emptyID string
+	fEmpty := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/resume" {
+			emptyID = str(fr.Params["sessionId"])
+			p.reply(fr.ID, obj{})
+			return true
+		}
+		if fr.Method == "session/prompt" && str(fr.Params["sessionId"]) == emptyID {
+			p.notify("session/update", obj{"sessionId": emptyID, "update": obj{"sessionUpdate": "agent_message_chunk", "content": obj{"type": "text", "text": "empty-resume-ok"}}})
+			p.reply(fr.ID, obj{"stopReason": "end_turn"})
+			return true
+		}
+		return false
+	})
+	hdrE := http.Header{"X-Conversation-Id": {"empty-resume"}}
+	ea1 := assistant(postJSONWithHeaders(t, fEmpty.g, "chat/completions", obj{"model": "mock-alt", "messages": []obj{user("e1")}}, hdrE, 200))
+	fEmpty.g.mu.Lock()
+	for _, s := range fEmpty.g.sessions {
+		s.last = time.Now().Add(-2 * time.Hour)
+	}
+	fEmpty.g.mu.Unlock()
+	fEmpty.g.reap()
+	beforeSetModel := len(fEmpty.framesFor("session/set_model"))
+	ea2 := assistant(postJSONWithHeaders(t, fEmpty.g, "chat/completions", obj{"model": "mock-alt", "reasoning_effort": "high", "messages": []obj{user("e1"), ea1, user("e2")}}, hdrE, 200))
+	if str(ea2["content"]) != "empty-resume-ok" || len(fEmpty.framesFor("session/set_model")) != beforeSetModel || len(fEmpty.framesFor("session/set_config_option")) != 1 {
+		t.Fatalf("empty resume response handling failed: ea2=%v set_model=%d set_opt=%d", ea2, len(fEmpty.framesFor("session/set_model"))-beforeSetModel, len(fEmpty.framesFor("session/set_config_option")))
+	}
 }
 
 func postJSONWithHeaders(t *testing.T, g *gateway, path string, b obj, headers http.Header, code int) obj {

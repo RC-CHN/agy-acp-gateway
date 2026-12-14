@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,8 +31,16 @@ type request struct {
 	responses, stream, includeUsage, hasTools, store, clientModel bool
 	cache                                                         bool
 	model, system, effort, previous, key, user                    string
+	toolsDigest, leadDigest                                       string
 	history                                                       []message
+	summary                                                       []msgSummary
 	tools                                                         []tool
+}
+type msgSummary struct {
+	role, id    string
+	blockTypes  []string
+	blockHashes []string
+	callHashes  []string
 }
 
 func content(v any, images *int) ([]obj, error) {
@@ -315,7 +322,99 @@ func parseInput(b obj, h http.Header, responses bool, extraSessionHeaders []stri
 			}
 		}
 	}
+	q.ensurePrepared()
 	return q, nil
+}
+func (q *request) ensurePrepared() {
+	if q.toolsDigest == "" {
+		q.toolsDigest = digest(q.tools)
+	}
+	if len(q.summary) != len(q.history) {
+		q.summary = summarizeMessages(q.history)
+	}
+	if q.leadDigest == "" {
+		for _, s := range q.summary {
+			if s.role == "user" {
+				if len(s.blockHashes) > 0 {
+					q.leadDigest = s.blockHashes[0]
+				} else {
+					q.leadDigest = s.role
+				}
+				break
+			}
+		}
+	}
+}
+func summarizeMessage(m message) msgSummary {
+	s := msgSummary{
+		role:        m.Role,
+		id:          m.ID,
+		blockTypes:  make([]string, len(m.Blocks)),
+		blockHashes: make([]string, len(m.Blocks)),
+		callHashes:  make([]string, len(m.Calls)),
+	}
+	for i, b := range m.Blocks {
+		s.blockTypes[i] = str(b["type"])
+		s.blockHashes[i] = digest(b)
+	}
+	for i, c := range m.Calls {
+		a := asObj(c["function"])
+		if norm, err := normalizeCall(str(c["id"]), str(a["name"]), a["arguments"]); err == nil {
+			s.callHashes[i] = digest(norm)
+		} else {
+			s.callHashes[i] = digest(c)
+		}
+	}
+	return s
+}
+func summarizeMessages(history []message) []msgSummary {
+	out := make([]msgSummary, len(history))
+	for i, m := range history {
+		out[i] = summarizeMessage(m)
+	}
+	return out
+}
+func summaryBlocksMatch(role string, inTypes, inHashes, oldTypes, oldHashes []string) (matched, exact bool) {
+	if slices.Equal(oldTypes, inTypes) && slices.Equal(oldHashes, inHashes) {
+		return true, true
+	}
+	// Tolerate clients stripping ephemeral per-turn text blocks (e.g. RAG snippets,
+	// temporary reminders, image annotations) when replaying persisted user turns.
+	if role != "user" || len(inHashes) == 0 || len(inHashes) >= len(oldHashes) ||
+		oldTypes[0] != inTypes[0] || oldHashes[0] != inHashes[0] {
+		return false, false
+	}
+	j := 1
+	for i := 1; i < len(oldHashes); i++ {
+		if j < len(inHashes) && oldTypes[i] == inTypes[j] && oldHashes[i] == inHashes[j] {
+			j++
+			continue
+		}
+		if oldTypes[i] != "text" {
+			return false, false
+		}
+	}
+	return j == len(inHashes), false
+}
+func prefixSummaryMatch(history, old []msgSummary) (bool, bool) {
+	if len(old) > len(history) {
+		return false, false
+	}
+	exact := true
+	for i, m := range old {
+		n := history[i]
+		if m.role != n.role || m.id != n.id || !slices.Equal(m.callHashes, n.callHashes) {
+			return false, false
+		}
+		ok, ex := summaryBlocksMatch(m.role, n.blockTypes, n.blockHashes, m.blockTypes, m.blockHashes)
+		if !ok {
+			return false, false
+		}
+		if !ex {
+			exact = false
+		}
+	}
+	return true, exact
 }
 func parseHeaderNames(raw string) []string {
 	var out []string
@@ -328,63 +427,6 @@ func parseHeaderNames(raw string) []string {
 	return out
 }
 func digest(v any) string { b := sha256.Sum256([]byte(enc(v))); return hex.EncodeToString(b[:]) }
-func blocksMatch(role string, incoming, old []obj) (matched, exact bool) {
-	if reflect.DeepEqual(old, incoming) {
-		return true, true
-	}
-	// Tolerate clients stripping ephemeral per-turn text blocks (e.g. RAG snippets,
-	// temporary reminders, image annotations) when replaying persisted user turns.
-	if role != "user" || len(incoming) == 0 || len(incoming) >= len(old) || !reflect.DeepEqual(old[0], incoming[0]) {
-		return false, false
-	}
-	j := 1
-	for i := 1; i < len(old); i++ {
-		if j < len(incoming) && reflect.DeepEqual(old[i], incoming[j]) {
-			j++
-			continue
-		}
-		if old[i]["type"] != "text" {
-			return false, false
-		}
-	}
-	return j == len(incoming), false
-}
-func prefixMatch(history, old []message) (bool, bool) {
-	if len(old) > len(history) {
-		return false, false
-	}
-	exact := true
-	for i, m := range old {
-		n := history[i]
-		if m.Role != n.Role || m.ID != n.ID || len(m.Calls) != len(n.Calls) {
-			return false, false
-		}
-		ok, ex := blocksMatch(m.Role, n.Blocks, m.Blocks)
-		if !ok {
-			return false, false
-		}
-		if !ex {
-			exact = false
-		}
-		for j, c := range m.Calls {
-			d := n.Calls[j]
-			if enc(c) == enc(d) {
-				continue
-			}
-			a, b := asObj(c["function"]), asObj(d["function"])
-			c1, e1 := normalizeCall(str(c["id"]), str(a["name"]), a["arguments"])
-			c2, e2 := normalizeCall(str(d["id"]), str(b["name"]), b["arguments"])
-			if e1 != nil || e2 != nil || enc(c1) != enc(c2) {
-				return false, false
-			}
-		}
-	}
-	return true, exact
-}
-func prefix(history, old []message) bool {
-	ok, _ := prefixMatch(history, old)
-	return ok
-}
 
 // Preserve historical roles and call IDs on rebuild. Image bytes stay in image blocks.
 func promptBlocks(history []message) []obj {

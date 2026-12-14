@@ -41,8 +41,9 @@ type rpcReply struct {
 	err    error
 }
 type peer struct {
-	observeStatus bool
-	writer        io.Writer
+	observeStatus               bool
+	canLoad, canResume, canFork bool
+	writer                      io.Writer
 	writeMu       sync.Mutex
 	mu            sync.Mutex
 	pending       map[string]chan rpcReply

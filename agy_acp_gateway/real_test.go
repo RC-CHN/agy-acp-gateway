@@ -399,8 +399,9 @@ func TestRealACP(t *testing.T) {
 	cc.mu.Lock()
 	dormantTurn2 := cc.turns[len(cc.turns)-1]
 	cc.mu.Unlock()
-	if str(dormantTurn2["sessionId"]) != dormantSID1 || !strings.Contains(systemPromptText(dormantTurn2), "dormant-system-marker") || g.telemetry.dashboard()["session_reloaded"] != uint64(1) {
-		t.Fatalf("real session/load mismatch: sid1=%q sid2=%q sys=%q reloaded=%v", dormantSID1, str(dormantTurn2["sessionId"]), systemPromptText(dormantTurn2), g.telemetry.dashboard()["session_reloaded"])
+	wantDormantSys := effectiveSystemPrompt("dormant-system-marker", false, true)
+	if str(dormantTurn2["sessionId"]) != dormantSID1 || systemPromptText(dormantTurn2) != wantDormantSys || g.telemetry.dashboard()["session_reloaded"] != uint64(1) {
+		t.Fatalf("real session/load mismatch: sid1=%q sid2=%q sys=%q want=%q reloaded=%v", dormantSID1, str(dormantTurn2["sessionId"]), systemPromptText(dormantTurn2), wantDormantSys, g.telemetry.dashboard()["session_reloaded"])
 	}
 	t.Log("real ACP dormant reap + session/load wake-up passed with identical upstream sessionId")
 

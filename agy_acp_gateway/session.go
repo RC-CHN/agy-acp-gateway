@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os/exec"
 	"regexp"
@@ -93,21 +94,24 @@ type gateway struct {
 	started                       time.Time
 }
 type dormantSession struct {
-	id, key, model, system string
-	tools                  []tool
-	history                []message
-	last                   time.Time
-	closed                 <-chan struct{}
+	id, key, model, system, toolsDigest string
+	summary                             []msgSummary
+	options                             []any
+	turns                               int
+	last, archivedAt                    time.Time
+	closed                              <-chan error
 }
 type session struct {
-	key, token, mcpID, id, tip, model, system, effort string
-	tools                                             []tool
-	options                                           []any
-	peer                                              *peer
-	busy                                              bool // owned by one HTTP handler; released when a tool batch is published
-	last                                              time.Time
-	history                                           []message
-	turn                                              *turn
+	key, token, mcpID, id, tip, model, system, effort, toolsDigest string
+	tools                                                          []tool
+	options                                                        []any
+	peer                                                           *peer
+	busy                                                           bool // owned by one HTTP handler; released when a tool batch is published
+	turns                                                          int
+	last                                                           time.Time
+	history                                                        []message
+	summary                                                        []msgSummary
+	turn                                                           *turn
 }
 type event struct {
 	kind, text string
@@ -154,7 +158,7 @@ func (g *gateway) forgetLocked(s *session) {
 	delete(g.ids, s.id)
 }
 
-func (g *gateway) removeLocked(s *session) <-chan struct{} {
+func (g *gateway) removeLocked(s *session) <-chan error {
 	if g.sessions[s.token] != s {
 		return nil
 	}
@@ -165,20 +169,42 @@ func (g *gateway) removeLocked(s *session) <-chan struct{} {
 	if s.id != "" {
 		id := s.id
 		active := s.turn != nil
-		done := make(chan struct{})
+		done := make(chan error, 1)
 		go func() {
-			defer close(done)
 			if active {
 				s.peer.notify("session/cancel", obj{"sessionId": id})
 			}
-			closeSession(s.peer, id)
+			done <- closeSession(s.peer, id)
+			close(done)
 		}()
 		return done
 	}
 	return nil
 }
-func (g *gateway) archiveLocked(s *session, closed <-chan struct{}) {
-	if s == nil || s.busy || s.turn != nil || s.id == "" || s.key == "" || len(s.history) == 0 {
+func closeConfirmed(err error) bool {
+	if err == nil {
+		return true
+	}
+	var rf *rpcFailure
+	if errors.As(err, &rf) && rf.wire != nil && rf.wire.Code != nil {
+		return *rf.wire.Code == -32002 || *rf.wire.Code == -32602
+	}
+	return false
+}
+func canFallbackFromLoad(err error) bool {
+	var rf *rpcFailure
+	if !errors.As(err, &rf) || rf.wire == nil || rf.wire.Code == nil {
+		return false
+	}
+	switch *rf.wire.Code {
+	case -32601, -32002, -32602, -32603:
+		return true
+	default:
+		return false
+	}
+}
+func (g *gateway) archiveLocked(s *session, closed <-chan error) {
+	if s == nil || s.busy || s.turn != nil || s.id == "" || s.key == "" || len(s.summary) == 0 {
 		return
 	}
 	if bucket := g.dormant[s.key]; bucket != nil {
@@ -198,7 +224,7 @@ func (g *gateway) archiveLocked(s *session, closed <-chan struct{}) {
 					victim = x
 					continue
 				}
-				xShort, vShort := len(x.history) <= 2, len(victim.history) <= 2
+				xShort, vShort := x.turns <= 1, victim.turns <= 1
 				if (xShort && !vShort) || (xShort == vShort && x.last.Before(victim.last)) {
 					victim = x
 				}
@@ -209,14 +235,17 @@ func (g *gateway) archiveLocked(s *session, closed <-chan struct{}) {
 		}
 	}
 	d := &dormantSession{
-		id:      s.id,
-		key:     s.key,
-		model:   s.model,
-		system:  s.system,
-		tools:   slices.Clone(s.tools),
-		history: slices.Clone(s.history),
-		last:    s.last,
-		closed:  closed,
+		id:          s.id,
+		key:         s.key,
+		model:       s.model,
+		system:      s.system,
+		toolsDigest: s.toolsDigest,
+		summary:     slices.Clone(s.summary),
+		options:     slices.Clone(s.options),
+		turns:       s.turns,
+		last:        s.last,
+		archivedAt:  time.Now(),
+		closed:      closed,
 	}
 	if g.dormant[d.key] == nil {
 		g.dormant[d.key] = map[*dormantSession]struct{}{}
@@ -243,31 +272,32 @@ func (g *gateway) matchDormantLocked(q request) *dormantSession {
 	var best *dormantSession
 	bestExact := false
 	for d := range g.dormant[q.key] {
-		if q.model != d.model || q.system != d.system || enc(q.tools) != enc(d.tools) {
+		if q.model != d.model || q.system != d.system || q.toolsDigest != d.toolsDigest {
 			continue
 		}
-		if len(q.history) <= len(d.history) {
+		if len(q.summary) <= len(d.summary) {
 			continue
 		}
-		ok, ex := prefixMatch(q.history, d.history)
+		ok, ex := prefixSummaryMatch(q.summary, d.summary)
 		if !ok {
 			continue
 		}
-		if slices.ContainsFunc(q.history[len(d.history):], func(m message) bool { return m.Role != "user" }) {
+		if slices.ContainsFunc(q.history[len(d.summary):], func(m message) bool { return m.Role != "user" }) {
 			continue
 		}
-		if best == nil || len(d.history) > len(best.history) ||
-			(len(d.history) == len(best.history) && ((ex && !bestExact) || (ex == bestExact && d.last.After(best.last)))) {
+		if best == nil || len(d.summary) > len(best.summary) ||
+			(len(d.summary) == len(best.summary) && ((ex && !bestExact) || (ex == bestExact && d.last.After(best.last)))) {
 			best = d
 			bestExact = ex
 		}
 	}
 	return best
 }
-func closeSession(p *peer, id string) {
+func closeSession(p *peer, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = p.call(ctx, "session/close", obj{"sessionId": id})
+	_, err := p.call(ctx, "session/close", obj{"sessionId": id})
+	return err
 }
 func (g *gateway) reap() {
 	g.mu.Lock()
@@ -276,6 +306,14 @@ func (g *gateway) reap() {
 		if !s.busy && s.turn == nil && time.Since(s.last) >= g.cfg.idle {
 			closed := g.removeLocked(s)
 			g.archiveLocked(s, closed)
+		}
+	}
+	dormantTTL := max(6*g.cfg.idle, 2*time.Hour)
+	for _, bucket := range g.dormant {
+		for d := range bucket {
+			if time.Since(d.archivedAt) >= dormantTTL {
+				g.forgetDormantLocked(d)
+			}
 		}
 	}
 }
@@ -342,7 +380,7 @@ func (g *gateway) incoming(p *peer, f frame) {
 	}
 	go p.reply(f.ID, obj{"outcome": out})
 }
-func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadID string, loadClosed <-chan struct{}) (bool, error) {
+func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadID string, loadClosed <-chan error, loadOptions []any) (bool, error) {
 	servers := []obj{}
 	if len(s.tools) > 0 {
 		servers = append(servers, obj{"type": "http", "name": "vbridge", "url": g.cfg.bridgeURL + "/mcp/" + s.token, "headers": []any{}})
@@ -359,31 +397,30 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadI
 	var err error
 	var id string
 	loaded := false
-	if loadID != "" {
+	if loadID != "" && (s.peer.canResume || s.peer.canLoad) {
+		canLoadID := true
 		if loadClosed != nil {
 			select {
-			case <-loadClosed:
+			case closeErr := <-loadClosed:
+				canLoadID = closeConfirmed(closeErr)
 			case <-setupCtx.Done():
 				return false, setupCtx.Err()
 			}
 		}
-		v, err = s.peer.call(setupCtx, "session/load", obj{"sessionId": loadID, "cwd": g.cfg.cwd, "mcpServers": servers, "_meta": meta})
-		if err == nil {
-			loaded = true
-			id = str(v["sessionId"])
-			if id == "" {
+		if canLoadID {
+			method := "session/load"
+			if s.peer.canResume {
+				method = "session/resume"
+			}
+			v, err = s.peer.call(setupCtx, method, obj{"sessionId": loadID, "cwd": g.cfg.cwd, "mcpServers": servers, "_meta": meta})
+			if err == nil {
+				loaded = true
 				id = loadID
-			}
-		} else if setupCtx.Err() != nil || ctx.Err() != nil {
-			if setupCtx.Err() == context.DeadlineExceeded {
-				s.peer.stop()
-			}
-			return false, err
-		} else {
-			select {
-			case <-s.peer.done:
+			} else if setupCtx.Err() != nil || ctx.Err() != nil || !canFallbackFromLoad(err) {
+				if setupCtx.Err() == context.DeadlineExceeded {
+					s.peer.stop()
+				}
 				return false, err
-			default:
 			}
 		}
 	}
@@ -413,11 +450,17 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadI
 	}
 	s.id = id
 	g.ids[id] = s
-	s.options = arr(v["configOptions"])
+	if options := arr(v["configOptions"]); options != nil {
+		s.options = options
+	} else if loaded && len(loadOptions) > 0 {
+		s.options = loadOptions
+	}
 	models := asObj(v["models"])
-	g.updateThoughtLevelsLocked(str(models["currentModelId"]), s.options)
+	currentModel := str(models["currentModelId"])
+	g.updateThoughtLevelsLocked(currentModel, s.options)
 	g.mu.Unlock()
-	if s.model != "" && str(models["currentModelId"]) != s.model {
+	needSetModel := s.model != "" && currentModel != s.model && (!loaded || currentModel != "")
+	if needSetModel {
 		var available []string
 		for _, x := range arr(models["availableModels"]) {
 			available = append(available, str(asObj(x)["modelId"]))
@@ -497,7 +540,9 @@ type lease struct {
 	fresh, resume, reloaded bool
 	rebuild                 rebuildReason
 	loadID                  string
-	loadClosed              <-chan struct{}
+	loadClosed              <-chan error
+	loadOptions             []any
+	loadTurns               int
 	input, delta            []message
 }
 
@@ -512,24 +557,19 @@ func transcriptKey(q request) string {
 	if q.key != "" {
 		return scope + "explicit/" + q.key
 	}
-	for _, m := range q.history {
-		if m.Role == "user" {
-			var lead any = m
-			if len(m.Blocks) > 0 {
-				lead = m.Blocks[0]
-			}
-			return scope + digest([]any{q.user, q.model, q.system, q.tools, lead})
-		}
+	if q.leadDigest != "" {
+		return scope + digest([]any{q.user, q.model, q.system, q.toolsDigest, q.leadDigest})
 	}
 	return ""
 }
 
 func matchesConfig(q request, s *session) bool {
-	return q.model == s.model && q.system == s.system && enc(q.tools) == enc(s.tools)
+	return q.model == s.model && q.system == s.system && q.toolsDigest == s.toolsDigest
 }
 
 func (g *gateway) matchTranscript(q request) *session {
 	before, outputs := toolSuffix(q.history)
+	beforeSummary := q.summary[:len(before)]
 	var best *session
 	bestExact := false
 	for s := range g.keys[q.key] {
@@ -537,35 +577,35 @@ func (g *gateway) matchTranscript(q request) *session {
 			continue
 		}
 		if s.busy {
-			if ok, ex := prefixMatch(q.history, s.history); ok && ex && len(q.history) == len(s.history) {
+			if ok, ex := prefixSummaryMatch(q.summary, s.summary); ok && ex && len(q.summary) == len(s.summary) {
 				return s
 			}
 			continue
 		}
 		var ok, ex bool
 		if s.turn != nil {
-			if len(outputs) == 0 || len(s.turn.published) == 0 || len(before) != len(s.history) ||
+			if len(outputs) == 0 || len(s.turn.published) == 0 || len(beforeSummary) != len(s.summary) ||
 				(q.effort != "" && q.effort != s.effort) {
 				continue
 			}
-			ok, ex = prefixMatch(before, s.history)
+			ok, ex = prefixSummaryMatch(beforeSummary, s.summary)
 			if !ok {
 				continue
 			}
 		} else {
-			if len(q.history) <= len(s.history) {
+			if len(q.summary) <= len(s.summary) {
 				continue
 			}
-			ok, ex = prefixMatch(q.history, s.history)
+			ok, ex = prefixSummaryMatch(q.summary, s.summary)
 			if !ok {
 				continue
 			}
-			if slices.ContainsFunc(q.history[len(s.history):], func(m message) bool { return m.Role != "user" }) {
+			if slices.ContainsFunc(q.history[len(s.summary):], func(m message) bool { return m.Role != "user" }) {
 				continue
 			}
 		}
-		if best == nil || len(s.history) > len(best.history) ||
-			(len(s.history) == len(best.history) && ((ex && !bestExact) || (ex == bestExact && s.last.After(best.last)))) {
+		if best == nil || len(s.summary) > len(best.summary) ||
+			(len(s.summary) == len(best.summary) && ((ex && !bestExact) || (ex == bestExact && s.last.After(best.last)))) {
 			best = s
 			bestExact = ex
 		}
@@ -574,6 +614,7 @@ func (g *gateway) matchTranscript(q request) *session {
 }
 
 func (g *gateway) acquire(q *request) (lease, error) {
+	q.ensurePrepared()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	var l lease
@@ -598,6 +639,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		}
 		if !q.hasTools {
 			q.tools = s.tools
+			q.toolsDigest = s.toolsDigest
 		}
 	}
 	if q.model == "" && len(g.catalog) > 0 {
@@ -614,9 +656,10 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		q.key = transcriptKey(*q)
 		s = g.matchTranscript(*q)
 		if s == nil {
-			dormant = g.matchDormantLocked(*q)
+			if g.worker.canResume || g.worker.canLoad {
+				dormant = g.matchDormantLocked(*q)
+			}
 			if dormant != nil {
-				g.forgetDormantLocked(dormant)
 				rebuild = rebuildNoSession
 			} else if len(q.history) == 1 && q.history[0].Role == "user" {
 				rebuild = rebuildNew
@@ -629,15 +672,6 @@ func (g *gateway) acquire(q *request) (lease, error) {
 						rebuild = rebuildPrefixMismatch
 						break
 					}
-				}
-			}
-		}
-		if s == nil && !q.responses && strings.HasPrefix(q.key, "chat/explicit/") && len(g.keys[q.key]) == 1 {
-			// Starting over on an explicitly named chat can abandon its sole
-			// published tool turn. Other transcript branches remain reusable.
-			for held := range g.keys[q.key] {
-				if !held.busy && held.turn != nil {
-					g.removeLocked(held)
 				}
 			}
 		}
@@ -665,6 +699,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			// available for a later continuation under the normal TTL/LRU policy.
 			parent = s
 			q.history = full
+			q.summary = slices.Concat(s.summary, q.summary)
 			q.key = ""
 			s = nil
 			rebuild = rebuildStateless
@@ -681,7 +716,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		}
 		if byID && q.system == "" {
 			q.system = s.system
-			compatible = q.model == s.model && enc(q.tools) == enc(s.tools)
+			compatible = q.model == s.model && q.toolsDigest == s.toolsDigest
 		}
 		if !compatible || (q.effort != "" && q.effort != s.effort) {
 			return l, toolHistory("tool results do not match the pending turn")
@@ -708,6 +743,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		default:
 			s.busy = true
 			s.history = append(s.history, outputs...)
+			s.summary = append(s.summary, q.summary[len(before):]...)
 			for _, m := range outputs {
 				s.turn.published[m.ID].reply <- m.Blocks
 			}
@@ -721,13 +757,24 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			return l, invalid("last message must be a user message or tool output")
 		}
 	}
+	if s == nil && !q.responses && strings.HasPrefix(q.key, "chat/explicit/") && len(g.keys[q.key]) == 1 {
+		// Starting over on an explicitly named chat can abandon its sole
+		// published tool turn. Other transcript branches remain reusable.
+		for held := range g.keys[q.key] {
+			if !held.busy && held.turn != nil {
+				g.removeLocked(held)
+			}
+		}
+	}
 	input := q.history
 	if s != nil {
 		if byID {
 			q.history = append(slices.Clone(s.history), q.history...)
+			q.summary = append(slices.Clone(s.summary), q.summary...)
 		}
-		if compatible && s.turn == nil && prefix(q.history, s.history) && len(q.history) > len(s.history) {
-			input = q.history[len(s.history):]
+		ok, _ := prefixSummaryMatch(q.summary, s.summary)
+		if compatible && s.turn == nil && ok && len(q.summary) > len(s.summary) {
+			input = q.history[len(s.summary):]
 			for _, m := range input {
 				if m.Role != "user" {
 					compatible = false
@@ -766,7 +813,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 					continue
 				}
 				// Prefer evicting single-turn sessions before multi-turn cached conversations.
-				xShort, vShort := len(x.history) <= 2, len(victim.history) <= 2
+				xShort, vShort := x.turns <= 1, victim.turns <= 1
 				if (xShort && !vShort) || (xShort == vShort && x.last.Before(victim.last)) {
 					victim = x
 				}
@@ -777,7 +824,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			closed := g.removeLocked(victim)
 			g.archiveLocked(victim, closed)
 		}
-		s = &session{key: q.key, token: uid(""), mcpID: uid(""), peer: g.worker, model: q.model, system: q.system, tools: q.tools}
+		s = &session{key: q.key, token: uid(""), mcpID: uid(""), peer: g.worker, model: q.model, system: q.system, toolsDigest: q.toolsDigest, tools: q.tools}
 		g.sessions[s.token] = s
 		if s.key != "" {
 			if g.keys[s.key] == nil {
@@ -787,9 +834,12 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		}
 		l.fresh = true
 		if dormant != nil {
+			g.forgetDormantLocked(dormant)
 			l.loadID = dormant.id
 			l.loadClosed = dormant.closed
-			l.delta = q.history[len(dormant.history):]
+			l.loadOptions = dormant.options
+			l.loadTurns = dormant.turns
+			l.delta = q.history[len(dormant.summary):]
 		}
 		if rebuild == rebuildNone {
 			rebuild = rebuildNew
@@ -798,6 +848,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 	}
 	s.busy = true
 	s.history = slices.Clone(q.history)
+	s.summary = slices.Clone(q.summary)
 	deadline, stop := context.WithTimeout(g.ctx, g.cfg.turnTimeout)
 	ctx, abort := context.WithCancelCause(deadline)
 	s.turn = &turn{ctx: ctx, abort: abort, cancel: func() { abort(context.Canceled); stop() }, events: make(chan event, 256)}
@@ -839,11 +890,14 @@ func (g *gateway) begin(ctx context.Context, l *lease, q request) error {
 		return nil
 	}
 	if l.fresh {
-		loaded, err := g.setup(ctx, l.s, q.clientModel, l.loadID, l.loadClosed)
+		loaded, err := g.setup(ctx, l.s, q.clientModel, l.loadID, l.loadClosed, l.loadOptions)
 		if err != nil {
 			return err
 		}
 		if loaded {
+			g.mu.Lock()
+			l.s.turns = l.loadTurns
+			g.mu.Unlock()
 			l.reloaded = true
 			l.fresh = false
 		}
@@ -906,6 +960,7 @@ func (g *gateway) finish(l lease, q request, id string, output []message, calls 
 		return nil
 	}
 	s.history = append(s.history, output...)
+	s.summary = append(s.summary, summarizeMessages(output)...)
 	if q.responses && q.store {
 		delete(g.tips, s.tip)
 		s.tip = id
@@ -914,6 +969,7 @@ func (g *gateway) finish(l lease, q request, id string, output []message, calls 
 	if len(calls) == 0 {
 		l.t.cancel()
 		s.turn = nil
+		s.turns++
 	} else {
 		s.turn.published = map[string]*pending{}
 		for _, c := range calls {

@@ -151,6 +151,7 @@ func (g *gateway) requireAuth(p *peer, f *failure) {
 		g.authError = f
 		g.retryingAuth = true
 		g.catalog = nil
+		g.clearDormantLocked()
 		p.stop()
 	}
 }
@@ -229,6 +230,12 @@ func (p *acpProcess) initialize(ctx context.Context) error {
 		return errors.New("unsupported ACP protocol version")
 	}
 	p.version = str(asObj(v["agentInfo"])["version"])
+	caps := asObj(v["agentCapabilities"])
+	sc := asObj(caps["sessionCapabilities"])
+	scSnake := asObj(caps["session_capabilities"])
+	p.canLoad = caps["loadSession"] == true || caps["load_session"] == true || asObj(sc["load"]) != nil || asObj(scSnake["load"]) != nil
+	p.canResume = asObj(sc["resume"]) != nil || asObj(scSnake["resume"]) != nil
+	p.canFork = asObj(sc["fork"]) != nil || asObj(scSnake["fork"]) != nil
 	return nil
 }
 
@@ -311,7 +318,7 @@ func runProcess(ctx context.Context, c command, g *gateway) (time.Duration, erro
 		if s.peer == p {
 			// A busy handler owns the pending RPC. Let it receive the buffered
 			// reply or the reader's terminal error before releasing its turn.
-			if !g.paused {
+			if !g.paused && !g.needsAuthLocked() && !g.retryingAuth {
 				g.archiveLocked(s, nil)
 			}
 			g.forgetLocked(s)

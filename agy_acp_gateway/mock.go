@@ -72,9 +72,16 @@ func (m *mockACP) handle(p *peer, f frame) {
 		m.mu.Unlock()
 		switch f.Method {
 		case "initialize":
-			reply(obj{"protocolVersion": 1, "agentInfo": obj{"name": "offline mock", "version": "1"}})
-		case "session/new", "session/load":
-			if f.Method == "session/load" {
+			reply(obj{
+				"protocolVersion": 1,
+				"agentInfo":       obj{"name": "offline mock", "version": "1"},
+				"agentCapabilities": obj{
+					"loadSession":         true,
+					"sessionCapabilities": obj{"close": obj{}, "load": obj{}, "resume": obj{}},
+				},
+			})
+		case "session/new", "session/load", "session/resume":
+			if f.Method == "session/load" || f.Method == "session/resume" {
 				m.mu.Lock()
 				ok := id != "" && m.archived[id]
 				m.mu.Unlock()
@@ -103,8 +110,8 @@ func (m *mockACP) handle(p *peer, f frame) {
 			}
 			if f.Method == "session/new" {
 				id = uid("mock_")
-			} else {
-				// Mirror real agy's replayHistory notifications emitted during session/load.
+			} else if f.Method == "session/load" {
+				// Mirror real agy's replayHistory notifications emitted during session/load (session/resume omits replay).
 				p.notify("session/update", obj{"sessionId": id, "update": obj{"sessionUpdate": "agent_message_chunk", "content": obj{"type": "text", "text": "historical-replay-must-be-ignored"}}})
 			}
 			m.mu.Lock()
