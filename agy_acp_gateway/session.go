@@ -360,6 +360,7 @@ type lease struct {
 	t             *turn
 	metricModel   string
 	fresh, resume bool
+	rebuild       rebuildReason
 	input         []message
 }
 
@@ -446,6 +447,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		q.model = mapped
 	}
 	var parent, s *session
+	var rebuild rebuildReason
 	byID := q.responses && q.previous != ""
 	q.cache = q.responses && !q.store && g.cfg.cacheStateless && !byID
 	if byID {
@@ -473,6 +475,21 @@ func (g *gateway) acquire(q *request) (lease, error) {
 	if !byID && (!q.responses || q.store || q.cache) {
 		q.key = transcriptKey(*q)
 		s = g.matchTranscript(*q)
+		if s == nil {
+			if len(q.history) == 1 && q.history[0].Role == "user" {
+				rebuild = rebuildNew
+			} else if len(g.keys[q.key]) == 0 {
+				rebuild = rebuildNoSession
+			} else {
+				rebuild = rebuildConfigChanged
+				for cand := range g.keys[q.key] {
+					if matchesConfig(*q, cand) {
+						rebuild = rebuildPrefixMismatch
+						break
+					}
+				}
+			}
+		}
 		if s == nil && !q.responses && strings.HasPrefix(q.key, "chat/explicit/") && len(g.keys[q.key]) == 1 {
 			// Starting over on an explicitly named chat can abandon its sole
 			// published tool turn. Other transcript branches remain reusable.
@@ -484,6 +501,13 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		}
 	} else {
 		q.key = ""
+		if !byID {
+			if len(q.history) == 1 && q.history[0].Role == "user" {
+				rebuild = rebuildNew
+			} else {
+				rebuild = rebuildStateless
+			}
+		}
 	}
 	if s != nil && s.busy {
 		return l, problem(429, "session_busy", "Wait for the current turn to finish.")
@@ -501,6 +525,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			q.history = full
 			q.key = ""
 			s = nil
+			rebuild = rebuildStateless
 		} else {
 			q.key = s.key
 		}
@@ -537,6 +562,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			}
 			// A complete transcript can rebuild after a pending tool times out.
 			s = nil
+			rebuild = rebuildNoSession
 		default:
 			s.busy = true
 			s.history = append(s.history, outputs...)
@@ -573,6 +599,11 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			if s.turn == nil && g.activeLocked() >= g.cfg.maxTurns {
 				return l, capacityExceeded
 			}
+			if !matchesConfig(*q, s) {
+				rebuild = rebuildConfigChanged
+			} else {
+				rebuild = rebuildPrefixMismatch
+			}
 			input = q.history
 			g.removeLocked(s)
 			s = nil
@@ -583,16 +614,25 @@ func (g *gateway) acquire(q *request) (lease, error) {
 	}
 	if s == nil {
 		if len(g.sessions) >= g.cfg.maxSessions {
-			var oldest *session
+			var victim *session
 			for _, x := range g.sessions {
-				if x != parent && !x.busy && x.turn == nil && (oldest == nil || x.last.Before(oldest.last)) {
-					oldest = x
+				if x == parent || x.busy || x.turn != nil {
+					continue
+				}
+				if victim == nil {
+					victim = x
+					continue
+				}
+				// Prefer evicting single-turn sessions before multi-turn cached conversations.
+				xShort, vShort := len(x.history) <= 2, len(victim.history) <= 2
+				if (xShort && !vShort) || (xShort == vShort && x.last.Before(victim.last)) {
+					victim = x
 				}
 			}
-			if oldest == nil {
+			if victim == nil {
 				return l, capacityExceeded
 			}
-			g.removeLocked(oldest)
+			g.removeLocked(victim)
 		}
 		s = &session{key: q.key, token: uid(""), mcpID: uid(""), peer: g.worker, model: q.model, system: q.system, tools: q.tools}
 		g.sessions[s.token] = s
@@ -603,6 +643,10 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			g.keys[s.key][s] = struct{}{}
 		}
 		l.fresh = true
+		if rebuild == rebuildNone {
+			rebuild = rebuildNew
+		}
+		l.rebuild = rebuild
 	}
 	s.busy = true
 	s.history = slices.Clone(q.history)

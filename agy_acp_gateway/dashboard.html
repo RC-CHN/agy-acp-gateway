@@ -760,6 +760,16 @@
           s.agent +
           " · 工具软屏蔽" +
           (s.soft_block_residual_tools ? "开启" : "关闭");
+        const r = t.session_rebuilt_reasons || {};
+        const rebuildParts = [
+          ["首轮", r.new],
+          ["无状态", r.stateless],
+          ["配置变更", r.config_changed],
+          ["前缀失配", r.prefix_mismatch],
+          ["无旧会话", r.no_session],
+        ]
+          .filter(([, n]) => n > 0)
+          .map(([label, n]) => label + " " + number.format(n));
         metrics("runtime", [
           ["ACP", c.alive ? "就绪" : "等待连接"],
           ["会话 / 上限", x.active + " / " + x.max],
@@ -770,7 +780,7 @@
             (c.last_observation_source ? " · 最近来源 " + c.last_observation_source : "")],
           ["增量复用", t.session_reused],
           ["工具续接", t.tool_resumed],
-          ["新建或重放", t.session_rebuilt],
+          ["新建或重放", number.format(t.session_rebuilt) + (rebuildParts.length ? " (" + rebuildParts.join(" · ") + ")" : "")],
           ["客户端断开", t.client_cancelled],
           ["工具等待超时", t.tool_timeouts],
           ["回合超时", t.turn_timeouts],

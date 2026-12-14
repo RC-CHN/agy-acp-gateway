@@ -225,3 +225,109 @@ func TestEphemeralUserBlocksAndCustomSessionHeaders(t *testing.T) {
 		t.Fatalf("expected rebuild when image block was dropped")
 	}
 }
+
+func TestSystemWhitespaceAndRebuildReasons(t *testing.T) {
+	c := defaults()
+	c.metrics = true
+	f := fixtureFor(t, c)
+
+	post := func(path string, body obj, headers http.Header) obj {
+		t.Helper()
+		w := invoke(context.Background(), f.g, "POST", "/v1/"+path, enc(body), headers)
+		if w.Code != 200 {
+			t.Fatalf("%s HTTP %d: %s", path, w.Code, w.Body.String())
+		}
+		var out obj
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1) new + whitespace-normalized system prompt reuse (no rebuild on trailing newline)
+	hdr := http.Header{"X-Conversation-Id": {"conv-reasons"}}
+	a1 := assistant(post("chat/completions", chat(obj{"role": "system", "content": "Be concise."}, user("turn 1")), hdr))
+	a2 := assistant(post("chat/completions", chat(obj{"role": "system", "content": "\nBe concise.  \n"}, user("turn 1"), a1, user("turn 2")), hdr))
+	if len(f.framesFor("session/new")) != 1 {
+		t.Fatalf("expected system prompt whitespace diff to reuse session, got %d session/new", len(f.framesFor("session/new")))
+	}
+
+	// 2) config_changed: explicit key exists, system prompt meaningfully changed
+	post("chat/completions", chat(obj{"role": "system", "content": "Be verbose."}, user("turn 1"), a1, user("turn 2"), a2, user("turn 3")), hdr)
+
+	// 3) prefix_mismatch: explicit key + matching config, but history was edited
+	post("chat/completions", chat(obj{"role": "system", "content": "Be concise."}, user("edited turn 1"), a1, user("turn 2")), hdr)
+
+	// 4) stateless: store:false multi-turn replay with -cache-stateless-responses=false
+	r1 := post("responses", obj{"store": false, "input": "stateless 1"}, nil)
+	post("responses", obj{"store": false, "input": withOutput([]any{user("stateless 1")}, r1, user("stateless 2"))}, nil)
+
+	// 5) no_session: multi-turn replay under a key with no live session
+	post("chat/completions", chat(user("old turn"), obj{"role": "assistant", "content": "old reply"}, user("resumed after restart")), http.Header{"X-Conversation-Id": {"conv-cold-replay"}})
+
+	stats := f.g.telemetry.dashboard()
+	reasons := asObj(stats["session_rebuilt_reasons"])
+	want := map[string]uint64{
+		"new":             2, // conv-reasons turn 1 + stateless turn 1
+		"stateless":       1, // stateless turn 2
+		"config_changed":  1, // Be verbose
+		"prefix_mismatch": 1, // edited turn 1
+		"no_session":      1, // conv-cold-replay
+	}
+	var sum uint64
+	for k, w := range want {
+		got, _ := reasons[k].(uint64)
+		if got != w {
+			t.Fatalf("rebuild reason %q = %d, want %d (all=%v)", k, got, w, reasons)
+		}
+		sum += got
+	}
+	if stats["session_rebuilt"] != sum || stats["session_reused"] != uint64(1) {
+		t.Fatalf("unexpected totals: rebuilt=%v reused=%v reasons=%v", stats["session_rebuilt"], stats["session_reused"], reasons)
+	}
+
+	metricsRes := invoke(context.Background(), f.g, "GET", "/metrics", "", nil)
+	if metricsRes.Code != 200 {
+		t.Fatalf("/metrics HTTP %d", metricsRes.Code)
+	}
+	metricsBody := metricsRes.Body.String()
+	for k, w := range want {
+		line := `agy_gateway_session_rebuilt_reason_total{reason="` + k + `"} ` + string(rune('0'+w)) + "\n"
+		if !strings.Contains(metricsBody, line) {
+			t.Fatalf("missing metric line %q in:\n%s", line, metricsBody)
+		}
+	}
+}
+
+func TestEvictionPrefersSingleTurnOverMultiTurn(t *testing.T) {
+	c := defaults()
+	c.maxSessions = 2
+	f := fixtureFor(t, c)
+
+	post := func(id string, msgs ...obj) obj {
+		t.Helper()
+		w := invoke(context.Background(), f.g, "POST", "/v1/chat/completions", enc(chat(msgs...)), http.Header{"X-Conversation-Id": {id}})
+		if w.Code != 200 {
+			t.Fatalf("%s HTTP %d: %s", id, w.Code, w.Body.String())
+		}
+		var out obj
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Build a multi-turn session first (older last-used timestamp).
+	a1 := assistant(post("long", user("l1")))
+	a2 := assistant(post("long", user("l1"), a1, user("l2")))
+	// Then a newer single-turn session.
+	post("short", user("s1"))
+	// A third session forces eviction: should evict "short", keeping "long" alive!
+	post("third", user("t1"))
+
+	beforeNew := len(f.framesFor("session/new"))
+	post("long", user("l1"), a1, user("l2"), a2, user("l3"))
+	if len(f.framesFor("session/new")) != beforeNew {
+		t.Fatalf("expected multi-turn session 'long' to survive eviction of single-turn session 'short'")
+	}
+}

@@ -134,7 +134,7 @@ func parseInput(b obj, h http.Header, responses bool, extraSessionHeaders []stri
 				return q, parameter("invalid_parameter", "store", "store must be a boolean")
 			}
 		}
-		q.system = str(b["instructions"])
+		q.system = strings.TrimSpace(str(b["instructions"]))
 		if raw := b["reasoning"]; raw != nil {
 			reasoning := asObj(raw)
 			if reasoning == nil {
@@ -262,10 +262,12 @@ func parseInput(b obj, h http.Header, responses bool, extraSessionHeaders []stri
 					return q, invalid("system instructions require text")
 				}
 			}
-			if q.system != "" {
-				q.system += "\n"
+			if part := strings.TrimSpace(texts(msg.Blocks)); part != "" {
+				if q.system != "" {
+					q.system += "\n"
+				}
+				q.system += part
 			}
-			q.system += texts(msg.Blocks)
 			continue
 		case "tool":
 			for _, b := range msg.Blocks {

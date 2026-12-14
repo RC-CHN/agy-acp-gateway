@@ -79,6 +79,26 @@ type cooldown struct {
 
 var latencyBounds = [...]float64{0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
 
+type rebuildReason uint8
+
+const (
+	rebuildNone rebuildReason = iota
+	rebuildNew
+	rebuildStateless
+	rebuildConfigChanged
+	rebuildPrefixMismatch
+	rebuildNoSession
+	rebuildReasonCount
+)
+
+var rebuildReasonNames = [...]string{
+	rebuildNew:            "new",
+	rebuildStateless:      "stateless",
+	rebuildConfigChanged:  "config_changed",
+	rebuildPrefixMismatch: "prefix_mismatch",
+	rebuildNoSession:      "no_session",
+}
+
 type telemetry struct {
 	mu                     sync.Mutex
 	history                usageHistory
@@ -86,6 +106,7 @@ type telemetry struct {
 	events                 [20]failureEvent
 	next, count            int
 	rebuilt, reused, tools uint64
+	rebuiltReasons         [rebuildReasonCount]uint64
 	cancelled, toolTimeout uint64
 	turnTimeout            uint64
 	latency                [len(latencyBounds)]uint64
@@ -148,6 +169,9 @@ func (g *gateway) recordRequest(at time.Time, path, id, model string, f *failure
 		t.tools++
 	case l.fresh:
 		t.rebuilt++
+		if l.rebuild > rebuildNone && l.rebuild < rebuildReasonCount {
+			t.rebuiltReasons[l.rebuild]++
+		}
 	case l.s != nil:
 		t.reused++
 	}
@@ -177,8 +201,12 @@ func (t *telemetry) dashboard() obj {
 	for id, c := range t.cooldowns {
 		cooldowns[id] = c
 	}
+	reasons := obj{}
+	for i := rebuildNew; i < rebuildReasonCount; i++ {
+		reasons[rebuildReasonNames[i]] = t.rebuiltReasons[i]
+	}
 	return obj{"today": t.history.Today, "utc_date": t.history.Date, "by_model": models, "cooldowns": cooldowns, "recent_errors": recent,
-		"session_rebuilt": t.rebuilt, "session_reused": t.reused, "tool_resumed": t.tools,
+		"session_rebuilt": t.rebuilt, "session_rebuilt_reasons": reasons, "session_reused": t.reused, "tool_resumed": t.tools,
 		"client_cancelled": t.cancelled, "tool_timeouts": t.toolTimeout, "turn_timeouts": t.turnTimeout}
 }
 
@@ -281,6 +309,10 @@ func (g *gateway) serveMetrics(w http.ResponseWriter, r *http.Request) error {
 		{"client_cancelled_total", t.cancelled}, {"tool_timeouts_total", t.toolTimeout}, {"turn_timeouts_total", t.turnTimeout},
 	} {
 		fmt.Fprintf(&out, "# TYPE agy_gateway_%s counter\nagy_gateway_%s %d\n", counter.name, counter.name, counter.value)
+	}
+	fmt.Fprintln(&out, "# TYPE agy_gateway_session_rebuilt_reason_total counter")
+	for i := rebuildNew; i < rebuildReasonCount; i++ {
+		fmt.Fprintf(&out, "agy_gateway_session_rebuilt_reason_total{reason=%q} %d\n", rebuildReasonNames[i], t.rebuiltReasons[i])
 	}
 	rate := 0.0
 	if u.Input != 0 {
