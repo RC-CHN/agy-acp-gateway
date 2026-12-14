@@ -44,14 +44,14 @@ type peer struct {
 	observeStatus               bool
 	canLoad, canResume, canFork bool
 	writer                      io.Writer
-	writeMu       sync.Mutex
-	mu            sync.Mutex
-	pending       map[string]chan rpcReply
-	seq           atomic.Uint64
-	done          chan struct{}
-	once          sync.Once
-	terminalErr   error
-	incoming      func(*peer, frame)
+	writeMu                     sync.Mutex
+	mu                          sync.Mutex
+	pending                     map[string]chan rpcReply
+	seq                         atomic.Uint64
+	done                        chan struct{}
+	once                        sync.Once
+	terminalErr                 error
+	incoming                    func(*peer, frame)
 }
 
 func newPeer(w io.Writer, receive func(*peer, frame)) *peer {

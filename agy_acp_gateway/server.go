@@ -49,7 +49,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pending := 0
 		evictable := len(g.sessions) < g.cfg.maxSessions
 		for _, s := range g.sessions {
-			if !s.busy && s.turn == nil {
+			if !s.busy && s.turn == nil && s.forking == 0 {
 				evictable = true
 			}
 			if s.turn != nil {

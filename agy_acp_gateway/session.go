@@ -107,6 +107,7 @@ type session struct {
 	options                                                        []any
 	peer                                                           *peer
 	busy                                                           bool // owned by one HTTP handler; released when a tool batch is published
+	forking                                                        int  // active in-flight session/fork calls pinning this idle parent
 	turns                                                          int
 	last                                                           time.Time
 	history                                                        []message
@@ -181,24 +182,43 @@ func (g *gateway) removeLocked(s *session) <-chan error {
 	}
 	return nil
 }
-func closeConfirmed(err error) bool {
+func closeConfirmed(err error, id string) bool {
 	if err == nil {
 		return true
 	}
 	var rf *rpcFailure
 	if errors.As(err, &rf) && rf.wire != nil && rf.wire.Code != nil {
-		return *rf.wire.Code == -32002 || *rf.wire.Code == -32602
+		code := *rf.wire.Code
+		if code == -32002 {
+			return true
+		}
+		if code == -32602 && rf.wire.Message != nil {
+			msg := *rf.wire.Message
+			return msg == "Session not found" || msg == "Session not found: "+id
+		}
 	}
 	return false
 }
-func canFallbackFromLoad(err error) bool {
+func isAuthRPCError(err error) bool {
+	var rf *rpcFailure
+	return errors.As(err, &rf) && rf.wire != nil && rf.wire.Code != nil && *rf.wire.Code == -32000
+}
+func canFallbackFromLoad(err error, id string) bool {
 	var rf *rpcFailure
 	if !errors.As(err, &rf) || rf.wire == nil || rf.wire.Code == nil {
 		return false
 	}
+	msg := ""
+	if rf.wire.Message != nil {
+		msg = strings.ToLower(*rf.wire.Message)
+	}
 	switch *rf.wire.Code {
-	case -32601, -32002, -32602, -32603:
+	case -32601, -32002:
 		return true
+	case -32602:
+		return msg == "session not found" || msg == strings.ToLower("Session not found: "+id) || strings.Contains(msg, "not found")
+	case -32603:
+		return strings.Contains(msg, "not found")
 	default:
 		return false
 	}
@@ -303,7 +323,7 @@ func (g *gateway) reap() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, s := range g.sessions {
-		if !s.busy && s.turn == nil && time.Since(s.last) >= g.cfg.idle {
+		if !s.busy && s.turn == nil && s.forking == 0 && time.Since(s.last) >= g.cfg.idle {
 			closed := g.removeLocked(s)
 			g.archiveLocked(s, closed)
 		}
@@ -380,7 +400,18 @@ func (g *gateway) incoming(p *peer, f frame) {
 	}
 	go p.reply(f.ID, obj{"outcome": out})
 }
-func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadID string, loadClosed <-chan error, loadOptions []any) (bool, error) {
+func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, l *lease) (loaded, forked bool, err error) {
+	parentPinned := l.forkParent != nil
+	unpinParent := func() {
+		if !parentPinned {
+			return
+		}
+		parentPinned = false
+		g.mu.Lock()
+		l.forkParent.forking--
+		g.mu.Unlock()
+	}
+	defer unpinParent()
 	servers := []obj{}
 	if len(s.tools) > 0 {
 		servers = append(servers, obj{"type": "http", "name": "vbridge", "url": g.cfg.bridgeURL + "/mcp/" + s.token, "headers": []any{}})
@@ -394,17 +425,33 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadI
 	setupCtx, cancel := context.WithTimeout(g.ctx, min(45*time.Second, g.cfg.turnTimeout))
 	defer cancel()
 	var v obj
-	var err error
 	var id string
-	loaded := false
-	if loadID != "" && (s.peer.canResume || s.peer.canLoad) {
+	if l.forkParent != nil && s.peer.canFork {
+		v, err = s.peer.call(setupCtx, "session/fork", obj{"sessionId": l.forkParent.id, "cwd": g.cfg.cwd, "mcpServers": servers, "_meta": meta})
+		unpinParent()
+		if err == nil {
+			id = str(v["sessionId"])
+			if id == "" || id == l.forkParent.id {
+				return false, false, protocolFailure
+			}
+			forked = true
+		} else if setupCtx.Err() != nil || ctx.Err() != nil || !canFallbackFromLoad(err, l.forkParent.id) {
+			if setupCtx.Err() == context.DeadlineExceeded {
+				s.peer.stop()
+			}
+			return false, false, err
+		}
+	} else if l.loadID != "" && (s.peer.canResume || s.peer.canLoad) {
 		canLoadID := true
-		if loadClosed != nil {
+		if l.loadClosed != nil {
 			select {
-			case closeErr := <-loadClosed:
-				canLoadID = closeConfirmed(closeErr)
+			case closeErr := <-l.loadClosed:
+				if isAuthRPCError(closeErr) {
+					return false, false, closeErr
+				}
+				canLoadID = closeConfirmed(closeErr, l.loadID)
 			case <-setupCtx.Done():
-				return false, setupCtx.Err()
+				return false, false, setupCtx.Err()
 			}
 		}
 		if canLoadID {
@@ -412,54 +459,58 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadI
 			if s.peer.canResume {
 				method = "session/resume"
 			}
-			v, err = s.peer.call(setupCtx, method, obj{"sessionId": loadID, "cwd": g.cfg.cwd, "mcpServers": servers, "_meta": meta})
+			v, err = s.peer.call(setupCtx, method, obj{"sessionId": l.loadID, "cwd": g.cfg.cwd, "mcpServers": servers, "_meta": meta})
 			if err == nil {
 				loaded = true
-				id = loadID
-			} else if setupCtx.Err() != nil || ctx.Err() != nil || !canFallbackFromLoad(err) {
+				id = l.loadID
+			} else if setupCtx.Err() != nil || ctx.Err() != nil || !canFallbackFromLoad(err, l.loadID) {
 				if setupCtx.Err() == context.DeadlineExceeded {
 					s.peer.stop()
 				}
-				return false, err
+				return false, false, err
 			}
 		}
 	}
-	if !loaded {
+	if !loaded && !forked {
 		v, err = s.peer.call(setupCtx, "session/new", obj{"cwd": g.cfg.cwd, "mcpServers": servers, "_meta": meta})
 		if err != nil {
 			if setupCtx.Err() == context.DeadlineExceeded {
 				s.peer.stop()
 			}
-			return false, err
+			return false, false, err
 		}
 		id = str(v["sessionId"])
 		if id == "" {
-			return false, protocolFailure
+			return false, false, protocolFailure
 		}
 	}
 	g.mu.Lock()
+	if existing := g.ids[id]; existing != nil && existing != s {
+		g.mu.Unlock()
+		return false, false, protocolFailure
+	}
 	if g.sessions[s.token] != s {
 		g.mu.Unlock()
 		go closeSession(s.peer, id)
-		return false, workerLost
+		return false, false, workerLost
 	}
 	if err := ctx.Err(); err != nil {
 		g.mu.Unlock()
 		go closeSession(s.peer, id)
-		return false, err
+		return false, false, err
 	}
 	s.id = id
 	g.ids[id] = s
 	if options := arr(v["configOptions"]); options != nil {
 		s.options = options
-	} else if loaded && len(loadOptions) > 0 {
-		s.options = loadOptions
+	} else if (loaded || forked) && len(l.loadOptions) > 0 {
+		s.options = l.loadOptions
 	}
 	models := asObj(v["models"])
 	currentModel := str(models["currentModelId"])
 	g.updateThoughtLevelsLocked(currentModel, s.options)
 	g.mu.Unlock()
-	needSetModel := s.model != "" && currentModel != s.model && (!loaded || currentModel != "")
+	needSetModel := s.model != "" && currentModel != s.model && (!(loaded || forked) || currentModel != "")
 	if needSetModel {
 		var available []string
 		for _, x := range arr(models["availableModels"]) {
@@ -467,13 +518,13 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadI
 		}
 		if len(available) > 0 && !slices.Contains(available, s.model) {
 			if !clientModel {
-				return false, protocolFailure
+				return false, false, protocolFailure
 			}
-			return false, modelUnavailable
+			return false, false, modelUnavailable
 		}
 		result, e := s.peer.call(ctx, "session/set_model", obj{"sessionId": id, "modelId": s.model})
 		if e != nil {
-			return false, e
+			return false, false, e
 		}
 		if options := arr(result["configOptions"]); options != nil {
 			g.mu.Lock()
@@ -484,7 +535,7 @@ func (g *gateway) setup(ctx context.Context, s *session, clientModel bool, loadI
 			g.mu.Unlock()
 		}
 	}
-	return loaded, nil
+	return loaded, forked, nil
 }
 func optionValue(raw []any, want string) string {
 	for _, x := range raw {
@@ -534,16 +585,17 @@ func toolSuffix(history []message) ([]message, []message) {
 }
 
 type lease struct {
-	s                       *session
-	t                       *turn
-	metricModel             string
-	fresh, resume, reloaded bool
-	rebuild                 rebuildReason
-	loadID                  string
-	loadClosed              <-chan error
-	loadOptions             []any
-	loadTurns               int
-	input, delta            []message
+	s                               *session
+	t                               *turn
+	metricModel                     string
+	fresh, resume, reloaded, forked bool
+	rebuild                         rebuildReason
+	loadID                          string
+	loadClosed                      <-chan error
+	loadOptions                     []any
+	loadTurns                       int
+	forkParent                      *session
+	input, delta                    []message
 }
 
 func transcriptKey(q request) string {
@@ -576,9 +628,11 @@ func (g *gateway) matchTranscript(q request) *session {
 		if !matchesConfig(q, s) {
 			continue
 		}
-		if s.busy {
-			if ok, ex := prefixSummaryMatch(q.summary, s.summary); ok && ex && len(q.summary) == len(s.summary) {
-				return s
+		if s.busy || s.forking > 0 {
+			if s.busy {
+				if ok, ex := prefixSummaryMatch(q.summary, s.summary); ok && ex && len(q.summary) == len(s.summary) {
+					return s
+				}
 			}
 			continue
 		}
@@ -624,7 +678,8 @@ func (g *gateway) acquire(q *request) (lease, error) {
 	if mapped, ok := g.cfg.models[q.model]; ok {
 		q.model = mapped
 	}
-	var parent, s *session
+	var parent, forkParent, s *session
+	var forkDelta []message
 	var dormant *dormantSession
 	var rebuild rebuildReason
 	byID := q.responses && q.previous != ""
@@ -685,7 +740,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			}
 		}
 	}
-	if s != nil && s.busy {
+	if s != nil && (s.busy || (s.forking > 0 && !(byID && !q.store))) {
 		return l, problem(429, "session_busy", "Wait for the current turn to finish.")
 	}
 	if byID {
@@ -698,6 +753,11 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			// A non-stored child has its own ACP turn. The stored tip remains
 			// available for a later continuation under the normal TTL/LRU policy.
 			parent = s
+			if g.worker.canFork && !parent.busy && parent.turn == nil && parent.id != "" && parent.peer == g.worker &&
+				matchesConfig(*q, parent) && !slices.ContainsFunc(q.history, func(m message) bool { return m.Role != "user" }) {
+				forkParent = parent
+				forkDelta = q.history
+			}
 			q.history = full
 			q.summary = slices.Concat(s.summary, q.summary)
 			q.key = ""
@@ -805,7 +865,7 @@ func (g *gateway) acquire(q *request) (lease, error) {
 		if len(g.sessions) >= g.cfg.maxSessions {
 			var victim *session
 			for _, x := range g.sessions {
-				if x == parent || x.busy || x.turn != nil {
+				if x == parent || x.busy || x.turn != nil || x.forking > 0 {
 					continue
 				}
 				if victim == nil {
@@ -821,6 +881,11 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			if victim == nil {
 				return l, capacityExceeded
 			}
+			// Claim the woken dormant entry before archiving the victim so a full
+			// dormant pool performs a clean 1-for-1 swap instead of evicting an extra entry.
+			if dormant != nil {
+				g.forgetDormantLocked(dormant)
+			}
 			closed := g.removeLocked(victim)
 			g.archiveLocked(victim, closed)
 		}
@@ -833,7 +898,12 @@ func (g *gateway) acquire(q *request) (lease, error) {
 			g.keys[s.key][s] = struct{}{}
 		}
 		l.fresh = true
-		if dormant != nil {
+		if forkParent != nil {
+			forkParent.forking++
+			l.forkParent = forkParent
+			l.loadOptions = slices.Clone(forkParent.options)
+			l.delta = forkDelta
+		} else if dormant != nil {
 			g.forgetDormantLocked(dormant)
 			l.loadID = dormant.id
 			l.loadClosed = dormant.closed
@@ -890,7 +960,7 @@ func (g *gateway) begin(ctx context.Context, l *lease, q request) error {
 		return nil
 	}
 	if l.fresh {
-		loaded, err := g.setup(ctx, l.s, q.clientModel, l.loadID, l.loadClosed, l.loadOptions)
+		loaded, forked, err := g.setup(ctx, l.s, q.clientModel, l)
 		if err != nil {
 			return err
 		}
@@ -900,6 +970,9 @@ func (g *gateway) begin(ctx context.Context, l *lease, q request) error {
 			g.mu.Unlock()
 			l.reloaded = true
 			l.fresh = false
+		} else if forked {
+			l.forked = true
+			l.fresh = false
 		}
 	}
 	if err := g.setEffort(ctx, l.s, q); err != nil {
@@ -907,7 +980,7 @@ func (g *gateway) begin(ctx context.Context, l *lease, q request) error {
 	}
 	go func() {
 		var blocks []obj
-		if l.reloaded {
+		if l.reloaded || l.forked {
 			blocks = promptBlocks(l.delta)
 		} else if l.fresh {
 			blocks = replayBlocks(l.input)

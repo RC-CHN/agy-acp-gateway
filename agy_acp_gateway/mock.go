@@ -77,10 +77,10 @@ func (m *mockACP) handle(p *peer, f frame) {
 				"agentInfo":       obj{"name": "offline mock", "version": "1"},
 				"agentCapabilities": obj{
 					"loadSession":         true,
-					"sessionCapabilities": obj{"close": obj{}, "load": obj{}, "resume": obj{}},
+					"sessionCapabilities": obj{"close": obj{}, "fork": obj{}, "load": obj{}, "resume": obj{}},
 				},
 			})
-		case "session/new", "session/load", "session/resume":
+		case "session/new", "session/load", "session/resume", "session/fork":
 			if f.Method == "session/load" || f.Method == "session/resume" {
 				m.mu.Lock()
 				ok := id != "" && m.archived[id]
@@ -89,6 +89,10 @@ func (m *mockACP) handle(p *peer, f frame) {
 					p.reject(f.ID)
 					return
 				}
+			}
+			if f.Method == "session/fork" && s == nil {
+				p.reject(f.ID)
+				return
 			}
 			s = &mockSession{}
 			servers := arr(f.Params["mcpServers"])
@@ -108,7 +112,7 @@ func (m *mockACP) handle(p *peer, f frame) {
 				}
 				s.tools = arr(v["tools"])
 			}
-			if f.Method == "session/new" {
+			if f.Method == "session/new" || f.Method == "session/fork" {
 				id = uid("mock_")
 			} else if f.Method == "session/load" {
 				// Mirror real agy's replayHistory notifications emitted during session/load (session/resume omits replay).

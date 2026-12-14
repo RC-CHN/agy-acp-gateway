@@ -525,6 +525,7 @@ func (g *gateway) recordProbeFailureLocked(f *failure, saved bool) {
 	g.retryingAuth = f.code == "acp_auth_required" && !g.needsAuthLocked() && (g.hadLogin || saved)
 	if f.code == "acp_auth_required" {
 		g.authError = f
+		g.clearDormantLocked()
 		if !g.retryingAuth {
 			// Remember that a login existed, but do not keep attributing a
 			// later externally restored keyring session to an old identity.

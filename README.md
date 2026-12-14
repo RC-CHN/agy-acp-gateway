@@ -129,7 +129,7 @@ docker run --rm --init --user "$(id -u):$(id -g)" \
   -e HOME=/data \
   -e GATEWAY_API_KEY \
   -e HTTPS_PROXY -e NO_PROXY \
-  ghcr.io/rc-chn/agy-acp-gateway:v0.1.1 \
+  ghcr.io/rc-chn/agy-acp-gateway:v0.1.2 \
   -listen 0.0.0.0:8080 -agy /usr/local/bin/agy -live
 ```
 
@@ -162,8 +162,8 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 - **纯净代理与安全隔离**：未显式指定 `-agent` 时，网关会自动在临时工作区生成极简配置 `gateway-clean`，移除 `agy` 默认的 12KB 编程提示词和全部内置编码工具，仅放行客户端注册的工具调用（如需恢复 `agy` 原生默认代理可传 `-agent default`）。
 - **工具调用与无状态续聊**：
   - 所有工具均在客户端本地执行，网关负责把模型的工具调用透传出来并等待回传结果。
-  - **有状态模式**（Chat 多轮 / Responses 默认 `store: true`）：可以使用 `previous_response_id` 续接 Responses，也可以发送完整的历史。网关先用 `prompt_cache_key`、`X-Session-Id`、`X-Conversation-Id` 或首轮指纹找候选，再核对上下文前缀。同一用户或显式键下的多个对话分支可独立复用会话。工具调用批次可乱序回传。
-  - **无状态与重放兜底**（Responses `store: false` 或 Chat 跨重启/过期会话）：携带完整对话及工具历史即可由新会话自动重放继续，不会重复触发客户端工具。 开启 `-cache-stateless-responses` 后，完整历史也可复用由同类请求留下的 ACP 会话。会话遵循 TTL 和容量限制，非存储响应的 ID 仍不可查询或续接。
+  - **有状态模式**（Chat 多轮 / Responses 默认 `store: true`）：可以使用 `previous_response_id` 续接 Responses，也可以发送完整的历史。网关先用 `prompt_cache_key`、`X-Session-Id`、`X-Conversation-Id` 或首轮指纹找候选，再核对上下文前缀。同一用户或显式键下的多个对话分支可独立复用会话，且允许用户消息中偶尔插入短暂附注。空闲过期或被淘汰的会话会按底层 ACP 能力优先通过 `session/resume` / `session/load` 唤醒复用。工具调用批次可乱序回传。
+  - **无状态与重放兜底**（Responses `store: false` 或 Chat 跨重启/过期会话）：携带完整对话及工具历史即可由新会话自动重放继续，不会重复触发客户端工具。基于空闲已存父响应发起 `previous_response_id` + `store: false` 纯用户续聊时，若底层 ACP 支持 `session/fork` 会直接分叉增量发送而不污染父会话。开启 `-cache-stateless-responses` 后，完整历史也可复用由同类请求留下的 ACP 会话。会话遵循 TTL 和容量限制，非存储响应的 ID 仍不可查询或续接。
 - **图片输入**：支持 PNG、JPEG、WebP、GIF 的 base64 data URL，单次请求解码总大小上限 20 MiB；暂不支持远程图片 URL。
 - **协议限制**：
   - 工具目前仅支持 `type: function`（不支持服务端托管工具）。

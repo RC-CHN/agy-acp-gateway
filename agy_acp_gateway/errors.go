@@ -168,7 +168,7 @@ func requestFailure(err error, ctx context.Context, q request, l lease) *failure
 	var f *failure
 	if errors.As(err, &rpc) {
 		continued := ""
-		if q.previous != "" && !l.fresh && l.s != nil {
+		if q.previous != "" && !l.fresh && !l.forked && l.s != nil {
 			continued = l.s.id
 		}
 		f = rpc.classify(q, continued, q.model)

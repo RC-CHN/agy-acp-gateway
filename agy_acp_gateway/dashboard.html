@@ -780,6 +780,7 @@
             (c.last_observation_source ? " · 最近来源 " + c.last_observation_source : "")],
           ["增量复用", t.session_reused],
           ["休眠唤醒", t.session_reloaded || 0],
+          ["会话分叉", t.session_forked || 0],
           ["工具续接", t.tool_resumed],
           ["新建或重放", number.format(t.session_rebuilt) + (rebuildParts.length ? " (" + rebuildParts.join(" · ") + ")" : "")],
           ["客户端断开", t.client_cancelled],

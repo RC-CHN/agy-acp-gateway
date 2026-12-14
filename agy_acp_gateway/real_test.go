@@ -405,6 +405,64 @@ func TestRealACP(t *testing.T) {
 	}
 	t.Log("real ACP dormant reap + session/load wake-up passed with identical upstream sessionId")
 
+	// When the ACP binary advertises session/fork (e.g. agy v1.5.30+), verify
+	// previous_response_id + store:false forks cleanly with exact single system prompt
+	// and independent MCP tool callbacks on both child and parent.
+	g.mu.Lock()
+	canFork := g.worker != nil && g.worker.canFork
+	g.mu.Unlock()
+	if canFork {
+		forkSys := "real-fork-system-marker"
+		forkParent := post(obj{"instructions": forkSys, "input": "fork-parent-turn", "tools": []obj{weather}})
+		forkChild := post(obj{"previous_response_id": forkParent["id"], "store": false, "instructions": forkSys, "input": "fork-child-only-marker weather-probe", "tools": []obj{weather}})
+		var childCall obj
+		for _, raw := range arr(forkChild["output"]) {
+			if o := asObj(raw); o["type"] == "function_call" {
+				childCall = o
+				break
+			}
+		}
+		if childCall == nil {
+			t.Fatalf("expected MCP tool call on forked child, got %v", forkChild)
+		}
+		cc.mu.Lock()
+		childTurn := cc.turns[len(cc.turns)-1]
+		cc.mu.Unlock()
+		wantForkSys := effectiveSystemPrompt(forkSys, true, true)
+		if got := systemPromptText(childTurn); got != wantForkSys {
+			t.Fatalf("forked child system prompt mismatch: got=%q want=%q", got, wantForkSys)
+		}
+		if childContents := enc(childTurn["contents"]); !strings.Contains(childContents, "fork-parent-turn") || !strings.Contains(childContents, "fork-child-only-marker") {
+			t.Fatalf("forked child did not inherit parent history natively: %s", childContents)
+		}
+		if g.telemetry.dashboard()["session_forked"] != uint64(1) {
+			t.Fatalf("expected session_forked=1, got %v", g.telemetry.dashboard()["session_forked"])
+		}
+		// Parent remains intact, isolated from child history, and completes its own independent MCP tool callback.
+		parentTool := post(obj{"previous_response_id": forkParent["id"], "instructions": forkSys, "input": "fork-parent-followup weather-probe", "tools": []obj{weather}})
+		var parentCall obj
+		for _, raw := range arr(parentTool["output"]) {
+			if o := asObj(raw); o["type"] == "function_call" {
+				parentCall = o
+				break
+			}
+		}
+		if parentCall == nil {
+			t.Fatalf("expected parent MCP tool call after child fork, got %v", parentTool)
+		}
+		cc.mu.Lock()
+		parentTurn := cc.turns[len(cc.turns)-1]
+		cc.mu.Unlock()
+		if parentContents := enc(parentTurn["contents"]); !strings.Contains(parentContents, "fork-parent-turn") || strings.Contains(parentContents, "fork-child-only-marker") {
+			t.Fatalf("parent history polluted or missing after child fork: %s", parentContents)
+		}
+		parentDone := post(obj{"previous_response_id": parentTool["id"], "instructions": forkSys, "input": []obj{{"type": "function_call_output", "call_id": parentCall["call_id"], "output": "fork-parent-sunny"}}})
+		if !strings.Contains(enc(parentDone["output"]), "offline-final") {
+			t.Fatalf("parent completion after child fork failed: %v", parentDone)
+		}
+		t.Log("real ACP tip session/fork verified with inherited parent history, child isolation, exact system prompt, and independent parent+child MCP callbacks")
+	}
+
 	// Defense-in-depth: when explicitly running agy's built-in default agent (or on fallback),
 	// built-in write_file and run_command calls must still be denied by session/request_permission.
 	t.Run("default_agent_permission_denial", func(t *testing.T) {

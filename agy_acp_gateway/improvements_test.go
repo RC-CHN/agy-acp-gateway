@@ -484,7 +484,7 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 		t.Fatalf("uncertain close should skip session/resume: resumes=%d news=%d", len(fBadClose.framesFor("session/resume")), len(fBadClose.framesFor("session/new")))
 	}
 
-	// 7) -32000 auth error on session/resume must surface 503 (not masked by session/new) and clear dormant index.
+	// 7) -32000 auth error on session/resume must surface 503 (not masked by session/new) and clear ALL dormant sessions.
 	fAuth := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
 		if fr.Method == "session/resume" {
 			_ = p.send(obj{"jsonrpc": "2.0", "id": fr.ID, "error": obj{"code": -32000, "message": "Authentication required"}})
@@ -494,6 +494,7 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 	})
 	hdrAuth := http.Header{"X-Conversation-Id": {"auth-conv"}}
 	aa1 := assistant(postJSONWithHeaders(t, fAuth.g, "chat/completions", chat(user("auth1")), hdrAuth, 200))
+	postJSONWithHeaders(t, fAuth.g, "chat/completions", chat(user("auth-other")), http.Header{"X-Conversation-Id": {"auth-other"}}, 200)
 	fAuth.g.mu.Lock()
 	for _, s := range fAuth.g.sessions {
 		s.last = time.Now().Add(-2 * time.Hour)
@@ -504,8 +505,24 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 	fAuth.g.mu.Lock()
 	dormantLeft := fAuth.g.dormantTotal
 	fAuth.g.mu.Unlock()
-	if len(fAuth.framesFor("session/new")) != 1 || dormantLeft != 0 {
-		t.Fatalf("auth error should not fall back to session/new and must clear dormant: news=%d dormant=%d", len(fAuth.framesFor("session/new")), dormantLeft)
+	if len(fAuth.framesFor("session/new")) != 2 || dormantLeft != 0 {
+		t.Fatalf("auth error should not fall back to session/new and must clear all dormant sessions: news=%d dormant=%d", len(fAuth.framesFor("session/new")), dormantLeft)
+	}
+	// Startup probe returning acp_auth_required must also clear any dormant sessions archived on prior worker exit.
+	fProbe := fixtureFor(t, defaults())
+	postJSONWithHeaders(t, fProbe.g, "chat/completions", chat(user("probe-dormant")), http.Header{"X-Conversation-Id": {"probe-conv"}}, 200)
+	fProbe.g.mu.Lock()
+	for _, s := range fProbe.g.sessions {
+		s.last = time.Now().Add(-2 * time.Hour)
+	}
+	fProbe.g.mu.Unlock()
+	fProbe.g.reap()
+	fProbe.g.mu.Lock()
+	fProbe.g.recordProbeFailureLocked(problem(503, "acp_auth_required", "auth required"), true)
+	probeDormant := fProbe.g.dormantTotal
+	fProbe.g.mu.Unlock()
+	if probeDormant != 0 {
+		t.Fatalf("recordProbeFailureLocked(acp_auth_required) must clear dormant sessions, got %d", probeDormant)
 	}
 
 	// 8) Empty {} session/resume response skips redundant set_model and preserves configOptions for effort.
@@ -535,6 +552,137 @@ func TestDormantSessionLoadAndFallback(t *testing.T) {
 	ea2 := assistant(postJSONWithHeaders(t, fEmpty.g, "chat/completions", obj{"model": "mock-alt", "reasoning_effort": "high", "messages": []obj{user("e1"), ea1, user("e2")}}, hdrE, 200))
 	if str(ea2["content"]) != "empty-resume-ok" || len(fEmpty.framesFor("session/set_model")) != beforeSetModel || len(fEmpty.framesFor("session/set_config_option")) != 1 {
 		t.Fatalf("empty resume response handling failed: ea2=%v set_model=%d set_opt=%d", ea2, len(fEmpty.framesFor("session/set_model"))-beforeSetModel, len(fEmpty.framesFor("session/set_config_option")))
+	}
+}
+
+func TestTipForkStatelessChild(t *testing.T) {
+	c := defaults()
+	c.metrics = true
+	f := fixtureFor(t, c)
+	tools := specs("weather")
+
+	// 1) Stored parent with instructions + tools, then stateless child forks from parent tip.
+	parent := postJSON(t, f.g, "responses", obj{"instructions": "fork-sys", "input": "parent turn", "tools": tools}, 200)
+	beforeNew := len(f.framesFor("session/new"))
+	child := postJSON(t, f.g, "responses", obj{"previous_response_id": parent["id"], "store": false, "instructions": "fork-sys", "input": "tools: child"}, 200)
+	calls := responseCalls(child)
+	if len(calls) != 1 || str(calls[0]["name"]) != "weather" {
+		t.Fatalf("expected child tool call after tip fork, got %v", child)
+	}
+	if len(f.framesFor("session/fork")) != 1 || len(f.framesFor("session/new")) != beforeNew {
+		t.Fatalf("expected session/fork without session/new: forks=%d news=%d", len(f.framesFor("session/fork")), len(f.framesFor("session/new")))
+	}
+	prompts := f.framesFor("session/prompt")
+	if got := enc(prompts[len(prompts)-1].Params["prompt"]); strings.Contains(got, "Conversation history follows") || !strings.Contains(got, "tools: child") {
+		t.Fatalf("expected delta-only prompt after tip fork, got %s", got)
+	}
+	// Child ID stays non-addressable.
+	postJSON(t, f.g, "responses", obj{"previous_response_id": child["id"], "input": "orphan"}, 400)
+	// Parent stays intact and completes its own tool turn independently.
+	p2 := postJSON(t, f.g, "responses", obj{"previous_response_id": parent["id"], "instructions": "fork-sys", "input": "tools: parent2"}, 200)
+	pCalls := responseCalls(p2)
+	if len(pCalls) != 1 {
+		t.Fatalf("parent tool turn failed after child fork: %v", p2)
+	}
+	p2Done := postJSON(t, f.g, "responses", obj{"previous_response_id": p2["id"], "instructions": "fork-sys", "input": []any{callResult(pCalls[0]["call_id"], "windy")}}, 200)
+	if !strings.Contains(responseText(p2Done), "windy") {
+		t.Fatalf("parent tool resume failed: %v", p2Done)
+	}
+	// Child omitting instructions when parent had instructions must NOT fork (no old instruction leak).
+	beforeForks := len(f.framesFor("session/fork"))
+	postJSON(t, f.g, "responses", obj{"previous_response_id": p2Done["id"], "store": false, "input": "no instructions"}, 200)
+	if len(f.framesFor("session/fork")) != beforeForks {
+		t.Fatalf("child with mismatched/omitted instructions should not fork parent")
+	}
+
+	stats := f.g.telemetry.dashboard()
+	if stats["session_forked"] != uint64(1) {
+		t.Fatalf("expected session_forked=1, got %v", stats["session_forked"])
+	}
+	if metricsBody := invoke(context.Background(), f.g, "GET", "/metrics", "", nil).Body.String(); !strings.Contains(metricsBody, "agy_gateway_session_forked_total 1\n") {
+		t.Fatalf("missing forked metric:\n%s", metricsBody)
+	}
+
+	// 2) Fallback to session/new + replayBlocks on -32601, and release parent.forking.
+	fFail := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/fork" {
+			p.reject(fr.ID)
+			return true
+		}
+		return false
+	})
+	fp := postJSON(t, fFail.g, "responses", obj{"input": "parent"}, 200)
+	fc := postJSON(t, fFail.g, "responses", obj{"previous_response_id": fp["id"], "store": false, "input": "child"}, 200)
+	if responseText(fc) != "echo: child" || len(fFail.framesFor("session/fork")) != 1 || len(fFail.framesFor("session/new")) != 2 {
+		t.Fatalf("fork fallback failed: fc=%v forks=%d news=%d", fc, len(fFail.framesFor("session/fork")), len(fFail.framesFor("session/new")))
+	}
+	// Parent must be unlocked (forking==0) and reusable.
+	fp2 := postJSON(t, fFail.g, "responses", obj{"previous_response_id": fp["id"], "input": "parent2"}, 200)
+	if responseText(fp2) != "echo: parent2" {
+		t.Fatalf("parent unusable after fork fallback: %v", fp2)
+	}
+
+	// 3) -32000 auth error on session/fork must surface 503 (not masked) and release parent.forking.
+	fAuth := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/fork" {
+			_ = p.send(obj{"jsonrpc": "2.0", "id": fr.ID, "error": obj{"code": -32000, "message": "Authentication required"}})
+			return true
+		}
+		return false
+	})
+	ap := postJSON(t, fAuth.g, "responses", obj{"input": "parent"}, 200)
+	postJSON(t, fAuth.g, "responses", obj{"previous_response_id": ap["id"], "store": false, "input": "child"}, 503)
+	if len(fAuth.framesFor("session/new")) != 1 {
+		t.Fatalf("auth error on fork should not fall back to session/new")
+	}
+
+	// 4) In-flight fork pins parent against mutating continuation (429 session_busy).
+	forkStarted := make(chan struct{}, 1)
+	releaseFork := make(chan struct{})
+	fPin := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/fork" {
+			select {
+			case forkStarted <- struct{}{}:
+			default:
+			}
+			<-releaseFork
+		}
+		return false
+	})
+	pp := postJSON(t, fPin.g, "responses", obj{"input": "pin parent"}, 200)
+	done := make(chan obj, 1)
+	go func() {
+		done <- postJSON(t, fPin.g, "responses", obj{"previous_response_id": pp["id"], "store": false, "input": "pin child"}, 200)
+	}()
+	<-forkStarted
+	postJSON(t, fPin.g, "responses", obj{"previous_response_id": pp["id"], "input": "blocked mutate"}, 429)
+	close(releaseFork)
+	if responseText(<-done) != "echo: pin child" {
+		t.Fatal("forked child did not complete")
+	}
+	if responseText(postJSON(t, fPin.g, "responses", obj{"previous_response_id": pp["id"], "input": "unblocked"}, 200)) != "echo: unblocked" {
+		t.Fatal("parent remained pinned after fork finished")
+	}
+
+	// 5) Prompt session-not-found on a forked child must return 502 (not 400 previous_response_unavailable).
+	var lostChildID string
+	fLostChild := fixtureWithACP(t, defaults(), func(p *peer, fr frame) bool {
+		if fr.Method == "session/fork" {
+			lostChildID = uid("lost_child_")
+			p.reply(fr.ID, obj{"sessionId": lostChildID})
+			return true
+		}
+		if fr.Method == "session/prompt" && str(fr.Params["sessionId"]) == lostChildID {
+			_ = p.send(obj{"jsonrpc": "2.0", "id": fr.ID, "error": obj{"code": -32002, "message": "Session not found"}})
+			return true
+		}
+		return false
+	})
+	lp := postJSON(t, fLostChild.g, "responses", obj{"input": "parent ok"}, 200)
+	postJSON(t, fLostChild.g, "responses", obj{"previous_response_id": lp["id"], "store": false, "input": "child lost"}, 502)
+	// Parent remains valid after child prompt failure.
+	if responseText(postJSON(t, fLostChild.g, "responses", obj{"previous_response_id": lp["id"], "input": "still valid"}, 200)) != "echo: still valid" {
+		t.Fatal("parent invalidated after forked child failure")
 	}
 }
 
