@@ -102,7 +102,7 @@ func normalizeCall(id, name string, args any) (obj, error) {
 	}
 	return historyCall(id, name, enc(v)), nil
 }
-func parseInput(b obj, h http.Header, responses bool) (q request, err error) {
+func parseInput(b obj, h http.Header, responses bool, extraSessionHeaders []string) (q request, err error) {
 	q.responses = responses
 	for _, field := range []string{"model", "instructions", "previous_response_id", "prompt_cache_key", "reasoning_effort"} {
 		if v := b[field]; v != nil {
@@ -305,17 +305,64 @@ func parseInput(b obj, h http.Header, responses bool) (q request, err error) {
 			break
 		}
 	}
+	if q.key == "" {
+		for _, name := range extraSessionHeaders {
+			if v := h.Get(name); v != "" {
+				q.key = v
+				break
+			}
+		}
+	}
 	return q, nil
 }
-func digest(v any) string { b := sha256.Sum256([]byte(enc(v))); return hex.EncodeToString(b[:]) }
-func prefix(history, old []message) bool {
-	if len(old) > len(history) {
-		return false
+func parseHeaderNames(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		name := http.CanonicalHeaderKey(strings.TrimSpace(part))
+		if name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
 	}
+	return out
+}
+func digest(v any) string { b := sha256.Sum256([]byte(enc(v))); return hex.EncodeToString(b[:]) }
+func blocksMatch(role string, incoming, old []obj) (matched, exact bool) {
+	if reflect.DeepEqual(old, incoming) {
+		return true, true
+	}
+	// Tolerate clients stripping ephemeral per-turn text blocks (e.g. RAG snippets,
+	// temporary reminders, image annotations) when replaying persisted user turns.
+	if role != "user" || len(incoming) == 0 || len(incoming) >= len(old) || !reflect.DeepEqual(old[0], incoming[0]) {
+		return false, false
+	}
+	j := 1
+	for i := 1; i < len(old); i++ {
+		if j < len(incoming) && reflect.DeepEqual(old[i], incoming[j]) {
+			j++
+			continue
+		}
+		if old[i]["type"] != "text" {
+			return false, false
+		}
+	}
+	return j == len(incoming), false
+}
+func prefixMatch(history, old []message) (bool, bool) {
+	if len(old) > len(history) {
+		return false, false
+	}
+	exact := true
 	for i, m := range old {
 		n := history[i]
-		if m.Role != n.Role || m.ID != n.ID || !reflect.DeepEqual(m.Blocks, n.Blocks) || len(m.Calls) != len(n.Calls) {
-			return false
+		if m.Role != n.Role || m.ID != n.ID || len(m.Calls) != len(n.Calls) {
+			return false, false
+		}
+		ok, ex := blocksMatch(m.Role, n.Blocks, m.Blocks)
+		if !ok {
+			return false, false
+		}
+		if !ex {
+			exact = false
 		}
 		for j, c := range m.Calls {
 			d := n.Calls[j]
@@ -326,11 +373,15 @@ func prefix(history, old []message) bool {
 			c1, e1 := normalizeCall(str(c["id"]), str(a["name"]), a["arguments"])
 			c2, e2 := normalizeCall(str(d["id"]), str(b["name"]), b["arguments"])
 			if e1 != nil || e2 != nil || enc(c1) != enc(c2) {
-				return false
+				return false, false
 			}
 		}
 	}
-	return true
+	return true, exact
+}
+func prefix(history, old []message) bool {
+	ok, _ := prefixMatch(history, old)
+	return ok
 }
 
 // Preserve historical roles and call IDs on rebuild. Image bytes stay in image blocks.

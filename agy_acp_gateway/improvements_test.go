@@ -151,3 +151,77 @@ func TestModelDirectoryAndTelemetry(t *testing.T) {
 		t.Fatal(res.Code, reloaded.usage.snapshot())
 	}
 }
+
+func TestEphemeralUserBlocksAndCustomSessionHeaders(t *testing.T) {
+	c := defaults()
+	c.cors = "https://app.example"
+	c.sessionHeaders = parseHeaderNames("x-custom-conv-id, X-Other-Id, x-custom-conv-id")
+	f := fixtureFor(t, c)
+
+	// CORS preflight advertises configured custom session headers.
+	pre := invoke(context.Background(), f.g, "OPTIONS", "/v1/chat/completions", "", http.Header{"Origin": {"https://app.example"}})
+	if pre.Code != 204 || !strings.Contains(pre.Header().Get("Access-Control-Allow-Headers"), "X-Custom-Conv-Id") {
+		t.Fatalf("preflight headers: code=%d allow=%q", pre.Code, pre.Header().Get("Access-Control-Allow-Headers"))
+	}
+
+	postWith := func(headers http.Header, body obj) obj {
+		t.Helper()
+		w := invoke(context.Background(), f.g, "POST", "/v1/chat/completions", enc(body), headers)
+		if w.Code != 200 {
+			t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+		}
+		var out obj
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Turn 1 includes ephemeral text blocks (middle + trailing) that the client strips before Turn 2.
+	turn1Full := obj{"role": "user", "content": []obj{
+		{"type": "text", "text": "hello world"},
+		{"type": "text", "text": "<ephemeral-mention>"},
+		{"type": "text", "text": "<persistent-time>"},
+		{"type": "text", "text": "<ephemeral-rag>"},
+	}}
+	turn1Persisted := obj{"role": "user", "content": []obj{
+		{"type": "text", "text": "hello world"},
+		{"type": "text", "text": "<persistent-time>"},
+	}}
+
+	// Works both with a custom session header and with implicit transcript key.
+	for _, headers := range []http.Header{{"X-Custom-Conv-Id": {"conv-1"}}, nil} {
+		beforeNew := len(f.framesFor("session/new"))
+		a1 := assistant(postWith(headers, chat(turn1Full)))
+		a2 := assistant(postWith(headers, chat(turn1Persisted, a1, user("follow up"))))
+		if str(a2["content"]) != "echo: follow up" {
+			t.Fatalf("unexpected reply: %v", a2)
+		}
+		if got := len(f.framesFor("session/new")) - beforeNew; got != 1 {
+			t.Fatalf("expected 1 reused session for headers=%v, got %d session/new", headers, got)
+		}
+	}
+
+	// Editing the primary user block must NOT reuse the existing session.
+	hdr := http.Header{"X-Custom-Conv-Id": {"conv-edit"}}
+	a1 := assistant(postWith(hdr, chat(turn1Full)))
+	beforeNew := len(f.framesFor("session/new"))
+	postWith(hdr, chat(user("edited prompt"), a1, user("next")))
+	if len(f.framesFor("session/new")) != beforeNew+1 {
+		t.Fatalf("expected rebuild when primary user block changed")
+	}
+
+	// Removing an image block must NOT be treated as an ephemeral text strip.
+	img := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl7p2QAAAAASUVORK5CYII="
+	imgTurn := obj{"role": "user", "content": []obj{
+		{"type": "text", "text": "describe image"},
+		{"type": "image_url", "image_url": obj{"url": "data:image/png;base64," + img}},
+	}}
+	hdrImg := http.Header{"X-Custom-Conv-Id": {"conv-img"}}
+	aImg := assistant(postWith(hdrImg, chat(imgTurn)))
+	beforeImg := len(f.framesFor("session/new"))
+	postWith(hdrImg, chat(user("describe image"), aImg, user("again")))
+	if len(f.framesFor("session/new")) != beforeImg+1 {
+		t.Fatalf("expected rebuild when image block was dropped")
+	}
+}

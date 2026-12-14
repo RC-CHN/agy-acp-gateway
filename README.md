@@ -197,6 +197,10 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 | `GATEWAY_USAGE_FILE` | 空 | 可选用量文件路径。容器可设为 `/data/gateway-usage.json` |
 | `GATEWAY_STATUS_OBSERVER` | `frida`（amd64 镜像） | 上游状态码观测模式：`frida` / `store` / `off` |
 | `GATEWAY_SENSITIVE_WORDS` | 内置预置词表 | 系统提示词 `U+034F` 零宽混淆词表（JSON 字符串数组）；设为空数组 `[]` 可关闭 |
+| `GATEWAY_CACHE_STATELESS_RESPONSES` | `false` | 允许带完整历史的 `store: false` Responses 在内部复用 ACP 会话与上游缓存 |
+| `GATEWAY_SESSION_IDLE_TTL` | `20m` | 空闲会话过期时间 |
+| `GATEWAY_MAX_SESSIONS` | `64` | 最大内存会话数 |
+| `GATEWAY_SESSION_ID_HEADERS` | 空 | 逗号分隔的额外会话路由请求头名（优先级在 `prompt_cache_key`、`X-Session-Id`、`X-Conversation-Id` 之后） |
 | `AGY_DATA_VOLUME` | `<项目名>_agy-data` | 指定复用的 Docker 数据卷名称 |
 | `AGY_EXPECTED_VERSION` / `AGY_EXPECTED_SHA256` | 空 | 可选构建参数，用于构建 AIO 镜像时校验 `agy` 版本与 ELF SHA-256 |
 
@@ -210,16 +214,17 @@ curl -fsS "$BASE_URL/v1/models/$MODEL_ID" -H "Authorization: Bearer $GATEWAY_API
 | `-agy` | 空（内置 mock） | 真实 `agy` 可执行文件路径 |
 | `-live` | `false` | 启用真实上游服务（需配合 `-agy`） |
 | `-api-key` | 读取 `GATEWAY_API_KEY` | Bearer 鉴权密钥 |
-| `-cache-stateless-responses` | `false` | 允许完整的 `store: false` 历史匹配内存中的 ACP 会话 |
+| `-cache-stateless-responses` | 读取 `GATEWAY_CACHE_STATELESS_RESPONSES`（默认 `false`） | 允许完整的 `store: false` 历史匹配内存中的 ACP 会话 |
 | `-metrics` | `false` | 启用带 API Key 鉴权的 Prometheus 指标 |
 | `-usage-file` | 读取 `GATEWAY_USAGE_FILE` | 保存累计、当日 UTC 及按模型的请求和 Token 计数 |
 | `-model-map` | `{}` | 模型别名映射，例如 `'{"gpt-4o":"实际模型ID"}'` |
 | `-agent` | `gateway-clean` | 指定 ACP Agent；传 `default` 可恢复 `agy` 原生代理 |
 | `-soft-block-residual-tools` | `true` | 软屏蔽 `agy` 无法从底层移除的残留内置工具名 |
 | `-sensitive-words` | 读取 `GATEWAY_SENSITIVE_WORDS` 或内置预置词表 | 系统提示词 `U+034F` 零宽混淆词表（JSON 字符串数组），传 `[]` 可关闭 |
-| `-max-sessions` | `64` | 最大内存会话数 |
+| `-max-sessions` | 读取 `GATEWAY_MAX_SESSIONS`（默认 `64`） | 最大内存会话数 |
 | `-max-concurrent-turns` | `8` | 最大并发执行回合数 |
-| `-session-idle-ttl` | `20m` | 空闲会话过期时间 |
+| `-session-idle-ttl` | 读取 `GATEWAY_SESSION_IDLE_TTL`（默认 `20m`） | 空闲会话过期时间 |
+| `-session-id-headers` | 读取 `GATEWAY_SESSION_ID_HEADERS`（默认空） | 逗号分隔的额外会话路由 HTTP 请求头名 |
 | `-tool-timeout` | `5m` | 等待客户端回传工具结果的超时时间 |
 | `-turn-timeout` | `15m` | 单回合最大超时时间 |
 | `-body-limit` | `32 MiB` | HTTP 请求体大小上限 |

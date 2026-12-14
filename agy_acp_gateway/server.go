@@ -71,7 +71,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Session-Id, X-Conversation-Id")
+				allowHeaders := "Authorization, Content-Type, X-Session-Id, X-Conversation-Id"
+				if len(g.cfg.sessionHeaders) > 0 {
+					allowHeaders += ", " + strings.Join(g.cfg.sessionHeaders, ", ")
+				}
+				w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
 				w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Retry-After")
 				break
 			}
@@ -121,7 +125,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpErr(err)
 		return
 	}
-	q, err := parseInput(b, r.Header, path == "/v1/responses")
+	q, err := parseInput(b, r.Header, path == "/v1/responses", g.cfg.sessionHeaders)
 	if err != nil {
 		httpErr(requestFailure(err, r.Context(), q, lease{}))
 		return

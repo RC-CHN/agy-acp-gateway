@@ -25,6 +25,7 @@ type config struct {
 	bodyLimit                                   int64
 	models                                      map[string]string
 	sensitiveWords                              []string
+	sessionHeaders                              []string
 	softBlockResidualTools, cacheStateless      bool
 	metrics                                     bool
 	usageFile                                   string
@@ -375,7 +376,11 @@ func transcriptKey(q request) string {
 	}
 	for _, m := range q.history {
 		if m.Role == "user" {
-			return scope + digest([]any{q.user, q.model, q.system, q.tools, m})
+			var lead any = m
+			if len(m.Blocks) > 0 {
+				lead = m.Blocks[0]
+			}
+			return scope + digest([]any{q.user, q.model, q.system, q.tools, lead})
 		}
 	}
 	return ""
@@ -388,28 +393,43 @@ func matchesConfig(q request, s *session) bool {
 func (g *gateway) matchTranscript(q request) *session {
 	before, outputs := toolSuffix(q.history)
 	var best *session
+	bestExact := false
 	for s := range g.keys[q.key] {
 		if !matchesConfig(q, s) {
 			continue
 		}
-		if s.busy && len(q.history) == len(s.history) && prefix(q.history, s.history) {
-			return s
+		if s.busy {
+			if ok, ex := prefixMatch(q.history, s.history); ok && ex && len(q.history) == len(s.history) {
+				return s
+			}
+			continue
 		}
+		var ok, ex bool
 		if s.turn != nil {
 			if len(outputs) == 0 || len(s.turn.published) == 0 || len(before) != len(s.history) ||
-				(q.effort != "" && q.effort != s.effort) || !prefix(before, s.history) {
+				(q.effort != "" && q.effort != s.effort) {
+				continue
+			}
+			ok, ex = prefixMatch(before, s.history)
+			if !ok {
 				continue
 			}
 		} else {
-			if len(q.history) <= len(s.history) || !prefix(q.history, s.history) {
+			if len(q.history) <= len(s.history) {
+				continue
+			}
+			ok, ex = prefixMatch(q.history, s.history)
+			if !ok {
 				continue
 			}
 			if slices.ContainsFunc(q.history[len(s.history):], func(m message) bool { return m.Role != "user" }) {
 				continue
 			}
 		}
-		if best == nil || len(s.history) > len(best.history) || (len(s.history) == len(best.history) && s.last.After(best.last)) {
+		if best == nil || len(s.history) > len(best.history) ||
+			(len(s.history) == len(best.history) && ((ex && !bestExact) || (ex == bestExact && s.last.After(best.last)))) {
 			best = s
+			bestExact = ex
 		}
 	}
 	return best

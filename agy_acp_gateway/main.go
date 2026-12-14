@@ -35,6 +35,29 @@ func run(ctx context.Context) error {
 		return nil
 	})
 	flag.StringVar(&c.cors, "cors-origins", "", "comma-separated allowed origins")
+	if value := os.Getenv("GATEWAY_MAX_SESSIONS"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("GATEWAY_MAX_SESSIONS must be an integer")
+		}
+		c.maxSessions = n
+	}
+	if value := os.Getenv("GATEWAY_SESSION_IDLE_TTL"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return errors.New("GATEWAY_SESSION_IDLE_TTL must be a duration")
+		}
+		c.idle = d
+	}
+	if value := os.Getenv("GATEWAY_CACHE_STATELESS_RESPONSES"); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("GATEWAY_CACHE_STATELESS_RESPONSES must be a boolean")
+		}
+		c.cacheStateless = enabled
+	}
+	sessionHeadersRaw := os.Getenv("GATEWAY_SESSION_ID_HEADERS")
+	flag.StringVar(&sessionHeadersRaw, "session-id-headers", sessionHeadersRaw, "comma-separated extra HTTP header names for explicit session routing (checked after prompt_cache_key, X-Session-Id, X-Conversation-Id)")
 	flag.IntVar(&c.maxSessions, "max-sessions", c.maxSessions, "maximum sessions")
 	flag.IntVar(&c.maxTurns, "max-concurrent-turns", c.maxTurns, "maximum active turns including pending tools")
 	flag.DurationVar(&c.idle, "session-idle-ttl", c.idle, "idle session lifetime")
@@ -77,10 +100,11 @@ func run(ctx context.Context) error {
 	flag.DurationVar(&c.authKeepalive, "auth-keepalive-interval", c.authKeepalive, "idle interval for silent managed agy credential checks (0 disables)")
 	flag.BoolVar(&c.dashboard, "dashboard", c.dashboard, "serve the embedded administration dashboard")
 	flag.StringVar(&c.credentialMode, "credential-mode", c.credentialMode, "credential management: managed or external")
-	flag.BoolVar(&c.cacheStateless, "cache-stateless-responses", false, "allow internal ACP transcript reuse for store:false Responses")
+	flag.BoolVar(&c.cacheStateless, "cache-stateless-responses", c.cacheStateless, "allow internal ACP transcript reuse for store:false Responses")
 	flag.BoolVar(&c.metrics, "metrics", false, "serve Prometheus metrics with the gateway API key")
 	flag.StringVar(&c.usageFile, "usage-file", os.Getenv("GATEWAY_USAGE_FILE"), "persist numeric usage counters in this JSON file")
 	flag.Parse()
+	c.sessionHeaders = parseHeaderNames(sessionHeadersRaw)
 	if c.authKeepalive < 0 {
 		return errors.New("auth-keepalive-interval must be nonnegative")
 	}
